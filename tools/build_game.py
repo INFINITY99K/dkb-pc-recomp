@@ -115,8 +115,9 @@ if DARWIN and (HOMEBREW_LLVM / 'clang').is_file():
 
 # Flags for generated code as LAS Recomp builds it (Makefile GENFLAGS, Windows), plus -march for the FP/SIMD lowering.
 # On AArch64 the lowering uses GCC vector extensions and fma, both baseline there, so no -mcpu is needed.
-GEN_FLAGS = ['-O1', '-fno-strict-aliasing', '-Wno-return-type', '-Wno-unused-label', '-fvisibility=hidden']
-RT_FLAGS = ['-O2', '-g', '-Wall', '-fno-strict-aliasing']
+GEN_FLAGS = ['-O1', '-fno-strict-aliasing', '-fno-math-errno', '-Wno-return-type', '-Wno-unused-label',
+             '-fvisibility=hidden']
+RT_FLAGS = ['-O2', '-g', '-Wall', '-fno-strict-aliasing', '-fno-math-errno']
 X86 = platform.machine().lower() in ('x86_64', 'amd64')   # -march is chosen after the options (host_march)
 if WIN:
     # _WIN32_WINNT: Windows 10, the port's minimum. MSYS2's headers default to it, llvm-mingw's (the release toolchain)
@@ -963,9 +964,49 @@ def main():
     ap.add_argument('--march', choices=('auto', 'v2', 'v3'), default='auto',
                     help='x86-64 level of the generated code and the runtime: v3 needs AVX2/FMA/BMI2, v2 only SSE4.2 '
                          '(default auto: v3 when this CPU has it)')
+    ap.add_argument('--gen-o2', dest='gen_o2', action='store_true', default=None,
+                    help='compile generated C chunks with -O2 (default on; disable with --gen-o1 or DKB_GEN_O2=0)')
+    ap.add_argument('--gen-o1', dest='gen_o2', action='store_false',
+                    help='compile generated C chunks with -O1 instead of -O2 (lower compile RAM)')
+    ap.add_argument('--fast-fp', dest='fast_fp', action='store_true', default=None,
+                    help='define DKB_FAST_FP for generated C (default on; disable with --strict-fp or DKB_FAST_FP=0)')
+    ap.add_argument('--fast-fp-rn', dest='fast_fp_rn', action='store_true', default=None,
+                    help='define DKB_FAST_FP_RN for generated C (default on; disable with --strict-fp or DKB_FAST_FP_RN=0)')
+    ap.add_argument('--strict-fp', action='store_true',
+                    help='disable DKB_FAST_FP and DKB_FAST_FP_RN (strict ARM64 NaN payload and rounding semantics)')
+    ap.add_argument('--no-gc-icf', action='store_true',
+                    help='disable -ffunction-sections/-fdata-sections and LLD --gc-sections/--icf=safe')
+    ap.add_argument('--keep-debug', action='store_true',
+                    help='keep debug symbols in the linked executable instead of stripping them')
+    ap.add_argument('--pgo-sample', type=Path,
+                    help='optional Sample PGO profile (.afdo) for -fprofile-sample-use')
     ap.add_argument('--expected', type=Path,
                     help='expected hashes (default tools/data/expected-<display version>.json)')
     args = ap.parse_args()
+    gen_o2 = (os.environ.get('DKB_GEN_O2', '1') != '0') if args.gen_o2 is None else args.gen_o2
+    fast_fp = (not args.strict_fp) and ((os.environ.get('DKB_FAST_FP', '1') != '0') if args.fast_fp is None else args.fast_fp)
+    fast_fp_rn = (not args.strict_fp) and ((os.environ.get('DKB_FAST_FP_RN', '1') != '0') if args.fast_fp_rn is None else args.fast_fp_rn)
+    gc_icf = (not args.no_gc_icf) and (not DARWIN) and (os.environ.get('DKB_GC_ICF', '1') != '0')
+    strip_debug = (not args.keep_debug) and (not DARWIN) and (os.environ.get('DKB_STRIP_DEBUG', '1') != '0')
+    if gen_o2:
+        GEN_FLAGS[0] = '-O2'
+    if fast_fp:
+        GEN_FLAGS.append('-DDKB_FAST_FP')
+    if fast_fp_rn:
+        GEN_FLAGS.append('-DDKB_FAST_FP_RN')
+    if gc_icf:
+        GEN_FLAGS += ['-ffunction-sections', '-fdata-sections']
+        RT_FLAGS += ['-ffunction-sections', '-fdata-sections']
+        LINK_FLAGS += ['-Wl,--gc-sections', '-Wl,--icf=safe']
+    if strip_debug:
+        LINK_FLAGS.append('-Wl,--strip-debug')
+    if args.pgo_sample:
+        pgo_path = args.pgo_sample.resolve()
+        if not pgo_path.is_file():
+            sys.exit(f'--pgo-sample {pgo_path} not found')
+        pgo_flag = cmd_arg(f'-fprofile-sample-use={flag_path(pgo_path)}')
+        GEN_FLAGS += [pgo_flag, '-Wno-backend-plugin', '-gline-tables-only', '-fdebug-info-for-profiling']
+        RT_FLAGS += [pgo_flag, '-Wno-backend-plugin', '-fdebug-info-for-profiling']
 
     gen = (args.gen or ROOT / 'generated' / args.version).resolve()
     out = (args.out or ROOT / 'build' / args.version).resolve()
@@ -1045,7 +1086,8 @@ def main():
 
     cpus = os.cpu_count() or 1
     budget = min(MEM_BUDGET, int(total_ram() * 0.8))
-    jobs = args.jobs or max(1, min(cpus, budget // JOB_MEM))
+    job_mem = JOB_MEM * 2 if gen_o2 else JOB_MEM
+    jobs = args.jobs or max(1, min(cpus, budget // job_mem))
     missing = [n for n in names if n not in hashes]
     if missing:
         sys.exit(f'{expected}: no exefs_sha256 for {missing}')
