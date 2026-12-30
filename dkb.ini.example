@@ -44,8 +44,21 @@
 # A thread waiting for a virtual core interrupts the owner when it runs game code: 1 = on, 2 = priority inheritance
 # without the interrupt, 0 = off (the old scheduling).
 # async_preempt = 1
-# Replay NVN submissions on their own thread, at most one frame behind the game (1 = on). Adds up to a frame of latency.
-# replay_async = 0
+# Direct core hand-off at SVC return to cut virtual-core scheduling stalls (1 = on, 0 = off).
+# sched_handoff = 1
+# Replay NVN submissions on their own thread, at most one frame behind the game (1 = on, 0 = off).
+# replay_async = 1
+# Minimum draw count per parallel replay slice (16 to 512).
+# par_slice_min = 96
+# Recorder ring-buffer head publish batching (0 = every packet, 16 = default).
+# rec_batch = 16
+# Uniform snapshot fast path: dedup cache, 8-bit radix sort, WC copy (1 = on, 0 = off).
+# usnap_opt = 1
+# Compute dispatch barriers: game (use the game's own barriers, default), 1 (compute barriers), 0 (full barriers).
+# cs_barrier = game
+# Deferred guest texture reads and ahead-of-read write-back copies (1 = on, 0 = off).
+# nx2_read_nowait = 1
+# wb_ahead = 1
 # 1 lifts the virtual core gate: guest threads run without the console's limit of one thread per core. For experiments
 # only: the game keeps per-core data without locks and can crash.
 # free_cores = 0
@@ -170,20 +183,19 @@
 # in front again. 0: it pauses when its window loses focus, as it does on the Switch when Home is pressed; a load
 # interrupted that way can stop for good. Read at each focus change.
 # assume_focus = 1
-# 0 hides the console window the game opens next to its own, for frontends such as Playnite; the log still goes to
-# logs/dkb.log. A command prompt the game was started from stays as it is. Changing this needs a restart.
-# console = 1
+# 0 (default) hides the console window when launched directly; 1 opens a diagnostic console beside the game (the log
+# always writes to logs/dkb.log). A command prompt the game was started from stays as it is. Read at start.
+# console = 0
 # Performance overlay in the top right corner: off, fps, full (frame rate, mean and longest frame time), breakdown
 # (full, with each frame's parts stacked in the graph: the game's own work, the GPU frame prep, the waits by cause, the
 # frame limit) or counter (the frame rate as a large outlined number with no background). F10 cycles the modes in
 # game, as do both stick clicks (L3 + R3) on a controller.
 # perf_overlay = off
-# The start-up screen: from the moment the window opens to the game's first picture, the window shows a scene of
-# its own with what the start prepares (the shaders, the pipelines earlier runs met), how far each step is and, on a
-# long start, about how long it has left. 1 draws it in a canyon at sunrise, 2 in a cavern deep under the ground,
-# lit by a shaft of light from far above, 3 over a dawn above a jungle ridge; 0 opens the window at the game's first
-# frame instead, as before. Read at start.
-# splash = 1
+# Pre-launch settings menu: 1 (default, opens settings before booting the game), 0 (launch straight into the game;
+# hold Shift at startup or pass --launcher to open it again). Read at start.
+# launcher = 1
+# The start-up screen: 0 (default, skip straight to the game), 1 canyon at sunrise, 2 cavern, 3 jungle ridge. Read at start.
+# splash = 0
 # Which GPU to use: its index in the log, or part of its name. Default: the first discrete GPU with Vulkan 1.3.
 # gpu_index = 0
 # gpu_name = NVIDIA

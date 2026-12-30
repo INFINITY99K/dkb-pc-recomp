@@ -34,6 +34,7 @@
 #include "cfg.h"
 #include "gfx.h"
 #include "host.h"
+#include "launcher.h"
 #include "platform/platform.h"
 #include "sha256.h"
 #include "splash.h"
@@ -767,6 +768,8 @@ int main(int argc, char **argv) {
     }
 #endif
     const char *mode = NULL;
+    int force_launcher = 0, force_no_launcher = 0;
+    const char *launcher_shot = NULL;
     for (int i = 1; i < argc; i++) {
         const char **path = !strcmp(argv[i], "--exefs") ? &cfg.exefs : !strcmp(argv[i], "--romfs") ? &cfg.romfs
                           : !strcmp(argv[i], "--profile") ? &cfg.profile : NULL;
@@ -786,14 +789,23 @@ int main(int argc, char **argv) {
                    rt_game_version ? "Tears of the Kingdom" : "Donkey Kong Bananza", rt_game_display);
             return 0;
         } else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-            printf("%s [--exefs DIR] [--romfs DIR] [--profile DIR] [--set KEY=VALUE ...] [--seconds S [--shot PNG]]\n"
+            printf("%s [--exefs DIR] [--romfs DIR] [--profile DIR] [--set KEY=VALUE ...] [--launcher | --no-launcher] [--seconds S [--shot PNG]]\n"
                    "  --set KEY=VALUE  a dkb.ini setting for this run only (dkb.ini.example lists the keys); the file "
                    "is not changed\n"
+                   "  --launcher       always open the pre-launch settings menu before starting\n"
+                   "  --no-launcher    skip the pre-launch settings menu and boot directly into the game\n"
                    "  --version        the port version and the game it was built for\n"
                    "  --seconds S      play for S seconds and exit; --shot PNG saves the last frame\n"
                    "Settings: dkb.ini next to the exe, or the environment (DKB_ and the key in capitals).\n",
                    argv[0]);
             return 0;
+        } else if (!strcmp(argv[i], "--launcher")) {
+            force_launcher = 1;
+        } else if (!strcmp(argv[i], "--no-launcher")) {
+            force_no_launcher = 1;
+        } else if (!strcmp(argv[i], "--launcher-shot")) {
+            if (++i == argc) return usage(argv[0]);
+            launcher_shot = argv[i];
         } else if (!strcmp(argv[i], "--set")) {
             if (++i == argc) return usage(argv[0]);   // applied at the start of main
         } else if (!strcmp(argv[i], "--shot")) {
@@ -805,6 +817,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "%s: unexpected argument '%s'\n", argv[0], argv[i]);
             return usage(argv[0]);
         }
+    }
+    if (launcher_shot) {
+        launcher_run(launcher_shot);
+        return 0;
     }
     if (cfg.shot && !cfg.seconds) return usage(argv[0]);
     if (cfg.seconds && mode) return usage(argv[0]);
@@ -818,10 +834,14 @@ int main(int argc, char **argv) {
         rt_log("version: this game was built with %s but started by the %s setup tools; run the setup again to rebuild it",
                rt_port_version, stale);
     if (!mode) {
-        // console = 0: a frontend that starts the game gets no console window in front of the game's (#238).
+        // Hide the auto-spawned console window immediately when console = 0 (default), before even the pre-launch
+        // settings menu opens. A shell the user started dkb.exe from is left untouched by plat_console_hide().
         if (!cfg_bool("DKB_CONSOLE")) {
             const char *why = plat_console_hide();
             if (why) rt_log("console: left as is: %s", why);   // tells #364-style reports which case they hit
+        }
+        if (launcher_should_show(force_launcher, force_no_launcher)) {
+            if (!launcher_run(NULL)) return 0;   // user closed launcher or clicked Quit
         }
         cfg.boot = cfg.seconds > 0;   // --seconds starts the game like --boot, with its checkpoints
         ach_init();
