@@ -346,6 +346,8 @@ long vk_validation_errors_total(void);             // validation errors since th
 int  vk_pool_init(pool_t *p);              // CPU-visible: guest storage imported (VK_EXT_external_memory_host) as one
                                            // VkBuffer; physical: device-local memory; virtual: a 64 KiB page table
 void vk_pool_fini(pool_t *p);              // drops images cut from the pool; waits for the GPU if it used the pool
+int  vk_pool_can_defer_fini(const pool_t *p, uint64_t *lo, uint64_t *hi);
+void vk_pool_fini_key(const pool_t *key, uint64_t lo, uint64_t size);
 int  vk_pool_map_virtual(pool_t *v, int n, const void *requests);   // nvn_mapping_t[n], checked by the front end
 void vk_texture_register(const dpool_ref *pool, int id, const tex_t *t, const view_t *v);
 void vk_sampler_register(const dpool_ref *pool, int id, const samp_par *s);
@@ -426,6 +428,8 @@ void vk_mem_gpu_wrote(const VkMemSpan *sp, uint64_t size);
 void vk_mem_gpu_wrote_many(void *pool, VkBuffer buffer, const uint64_t (*runs)[2], uint32_t n);
 int vk_mem_gpu_kept(const VkMemSpan *sp, uint64_t size);    // as vk_mem_gpu_wrote, but whole pages stay in the mirror; 0: none did
 int vk_mem_kept_overlaps(uint64_t addr, uint64_t size);     // a kept GPU write lies in the range
+int vk_mem_kept_overlaps_pool(void *pool, uint64_t addr, uint64_t size);   // same, given a resolved PoolRec
+void mem_probe_copy_page(uint64_t page, void *dst, const uint32_t *offs, const uint32_t *lens, int n);   // memory.c
 uint64_t vk_mem_mirror_gen(void);   // changes whenever a mirror is made or dropped, and with every submission
 int vk_mem_shadow_on(void);         // shadow storage is in use (DKB_SHADOW)
 void vk_mem_threads(void);         // the workers of sliced passes bind mirrors too (vk_exec.c), from now on
@@ -1180,6 +1184,7 @@ void vk_pipeline_set_dynamic(VkCommandBuffer cb, const VkPipeState *s);
 // The same, recording only the states whose inputs differ from prev, the state last recorded into cb (NULL: all).
 void vk_pipeline_set_dynamic_from(VkCommandBuffer cb, const VkPipeState *s, const VkPipeState *prev);
 int vk_pipeline_vertex_input_dynamic(void);    // 1: vertex input is VK_EXT_vertex_input_dynamic_state
+int vk_pipeline_all_dynamic(void);             // 1: all dynamic state extensions active (compact pipeline memo key)
 // Translator answers from the bound state: attr_type from the vertex attribute formats (vs), frag_out_type from the
 // colour target formats (fs). Other fields are left as they are; either pointer may be NULL.
 void vk_pipeline_answers(const VkPipeState *s, GfxShaderAnswers *vs, GfxShaderAnswers *fs);

@@ -193,7 +193,7 @@ static void present_image(const tex_t *t, const int crop[4], uint64_t at_ns, uin
 }
 
 // ---- Asynchronous replay
-enum { RI_SUBMIT, RI_PRESENT, RI_RELEASE, RI_WRITE_BACK };
+enum { RI_SUBMIT, RI_PRESENT, RI_RELEASE, RI_WRITE_BACK, RI_POOL_FINI };
 typedef struct {
     int kind, n, has_crop, crop[4];
     uint64_t value, submit_no, at, queued, submitted_ticks;
@@ -203,20 +203,23 @@ typedef struct {
     double look_deg[2];
     int invert[2];
     uint64_t *h;
-    const tex_t *tex;   // RI_RELEASE: a copy the item owns (the game may reuse the object's memory)
-                        // RI_WRITE_BACK: at is the guest address, queued the size
+    const tex_t *tex;       // RI_RELEASE: a copy the item owns (the game may reuse the object's memory)
+                            // RI_WRITE_BACK: at is the guest address, queued the size
+    const pool_t *pool_key; // RI_POOL_FINI: opaque key (never dereferenced); at = lo, queued = hi
 } ReplayItem;
 #define RQ_CAP 1024   // a frame queues 1 submit and 1 present, and up to a few hundred releases
-enum { DR_POOL_FINI, DR_MAP_VIRTUAL, DR_TEX_RELEASE, DR_PROG_RELEASE, DR_FINISH, DR_READ_TEXELS, DR_WRITE_TEXELS,
-       DR_GUEST_READ, DR_FRAME, DR_FULL, DR_CHECK, DR_N };
+enum { DR_POOL_FINI, DR_POOL_FINI_QUEUED, DR_MAP_VIRTUAL, DR_TEX_RELEASE, DR_PROG_RELEASE, DR_FINISH, DR_READ_TEXELS,
+       DR_WRITE_TEXELS, DR_GUEST_READ, DR_FRAME, DR_FULL, DR_CHECK, DR_N };
 static const char *const dr_name[DR_N] = {
-    "pool_fini", "map_virtual", "texture_release (queued)", "program_release", "finish", "read_texels (writer fence)",
-    "write_texels", "guest_read (writer fence)", "frame bound", "queue full", "check drain"};
+    "pool_fini", "pool_fini (queued)", "map_virtual", "texture_release (queued)", "program_release", "finish",
+    "read_texels (writer fence)", "write_texels", "guest_read (writer fence)", "frame bound", "queue full", "check drain"};
 
 static PlatMutex rl = PLAT_MUTEX_INIT;
 static PlatCond rcv = PLAT_COND_INIT;   // item queued, item taken, item done
 static ReplayItem rq[RQ_CAP];
 static int rq_head, rq_n, r_busy, r_started;
+static int r_pending_pfini;   // atomic: queued + in-flight RI_POOL_FINI items (checked lock-free by vk_be_pool_init)
+static struct { int active; const pool_t *key; uint64_t lo, hi; } r_cur_pfini;   // rl: in-flight RI_POOL_FINI
 static uint64_t r_presents_queued, r_presents_done, r_submit_done, game_frames;
 static uint64_t r_items_queued, r_items_done;   // every item, for replay_drain
 // Under rl: calls, calls that waited and the time waited per cause, since the last replay_log line and over the run.
@@ -228,7 +231,7 @@ static uint64_t ck_reads, ck_diff, ck_diff_unexplained, ck_diff_idle;
 int vk_replay_async(void) {
     static int on = -1;
     if (on < 0) {
-        on = cfg_bool("DKB_REPLAY_ASYNC");   // off by default: no measured gain yet, one more frame of latency
+        on = cfg_bool("DKB_REPLAY_ASYNC");   // on by default (cfg.c metas)
         rt_log("vk: replay %s (DKB_REPLAY_ASYNC=%d)",
                on ? "on its own thread, at most one frame behind the game" : "on the submitting thread", on);
     }
@@ -279,6 +282,9 @@ static void replay_main(void *arg) {
         rq_head = (rq_head + 1) % RQ_CAP;
         rq_n--;
         r_busy = 1;
+        if (it.kind == RI_POOL_FINI) {
+            r_cur_pfini.active = 1, r_cur_pfini.key = it.pool_key, r_cur_pfini.lo = it.at, r_cur_pfini.hi = it.queued;
+        }
         plat_cond_broadcast(&rcv);
         plat_mutex_unlock(&rl);
         vk_texture_wb_poll();   // asynchronous write-backs whose copies completed
@@ -295,6 +301,9 @@ static void replay_main(void *arg) {
             vk_present_drain();
             vk_texture_release(it.tex);
             free((void *)it.tex);
+        } else if (it.kind == RI_POOL_FINI) {
+            vk_present_drain();
+            vk_pool_fini_key(it.pool_key, it.at, it.queued - it.at);
         } else {
             uint64_t frame = __atomic_add_fetch(&gfx_counters.frames, 1, __ATOMIC_RELAXED);
             present_image(it.tex, it.has_crop ? it.crop : NULL, it.at, it.queued, frame, it.value, it.antilag, it.reflex,
@@ -303,6 +312,10 @@ static void replay_main(void *arg) {
         plat_mutex_lock(&rl);
         if (it.kind == RI_SUBMIT) r_submit_done = it.submit_no;
         else if (it.kind == RI_PRESENT) r_presents_done++;
+        else if (it.kind == RI_POOL_FINI) {
+            r_cur_pfini.active = 0;
+            __atomic_sub_fetch(&r_pending_pfini, 1, __ATOMIC_RELEASE);
+        }
         r_items_done++;
         r_busy = 0;
         plat_cond_broadcast(&rcv);
@@ -349,7 +362,8 @@ static uint64_t replay_enqueue(ReplayItem *it) {
         wait_counted(DR_FULL, p0);
         core_back_unlocked(&away);
     }
-    it->value = it->kind == RI_RELEASE || it->kind == RI_WRITE_BACK ? 0 : vk_sync_reserve();   // these signal nothing
+    it->value = it->kind == RI_RELEASE || it->kind == RI_WRITE_BACK || it->kind == RI_POOL_FINI ? 0 : vk_sync_reserve();   // these signal nothing
+    if (it->kind == RI_POOL_FINI) __atomic_add_fetch(&r_pending_pfini, 1, __ATOMIC_RELEASE);
     rq[(rq_head + rq_n) % RQ_CAP] = *it;
     rq_n++;
     r_items_queued++;
@@ -457,8 +471,37 @@ static void vk_be_present(const tex_t *t, const int crop[4], uint64_t at_ns) {
 // vk_pipeline.c drops a released program's pipelines here.
 WEAK void vk_program_release(const prog_t *p) { (void)p; }
 
-static int vk_be_pool_init(pool_t *p) { vk_sync_start(); return vk_pool_init(p); }
-static void vk_be_pool_fini(pool_t *p) { vk_sync_start(); replay_drain(DR_POOL_FINI); vk_present_drain(); vk_pool_fini(p); }
+static int vk_be_pool_init(pool_t *p) {
+    vk_sync_start();
+    if (gfx_replay_async() && __atomic_load_n(&r_pending_pfini, __ATOMIC_ACQUIRE) > 0) {
+        uint64_t plo = (uintptr_t)p->mem, phi = plo + p->size;
+        int hit = 0;
+        plat_mutex_lock(&rl);
+        if (r_cur_pfini.active && (r_cur_pfini.key == p || (plo < r_cur_pfini.hi && r_cur_pfini.lo < phi))) hit = 1;
+        for (int i = 0; !hit && i < rq_n; i++) {
+            const ReplayItem *it = &rq[(rq_head + i) % RQ_CAP];
+            if (it->kind == RI_POOL_FINI && (it->pool_key == p || (plo < it->queued && it->at < phi))) hit = 1;
+        }
+        plat_mutex_unlock(&rl);
+        if (hit) replay_drain(DR_POOL_FINI);
+    }
+    return vk_pool_init(p);
+}
+static void vk_be_pool_fini(pool_t *p) {
+    vk_sync_start();
+    uint64_t lo = 0, hi = 0;
+    if (gfx_replay_async() && vk_pool_can_defer_fini(p, &lo, &hi)) {
+        ReplayItem it = {.kind = RI_POOL_FINI, .pool_key = p, .at = lo, .queued = hi};
+        plat_mutex_lock(&rl);
+        dr_calls[DR_POOL_FINI_QUEUED]++, dr_tcalls[DR_POOL_FINI_QUEUED]++;
+        plat_mutex_unlock(&rl);
+        replay_enqueue(&it);
+        return;
+    }
+    replay_drain(DR_POOL_FINI);
+    vk_present_drain();
+    vk_pool_fini(p);
+}
 static int vk_be_pool_map_virtual(pool_t *v, int n, const void *requests) {
     vk_sync_start();
     replay_drain(DR_MAP_VIRTUAL);
@@ -695,7 +738,7 @@ static int nowait_mode(void) {
     static int on = -1;
     int mode = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
     if (mode < 0) {
-        mode = rt_game_version ? 0 : rt_knob("NX2_READ_NOWAIT", "0");
+        mode = rt_game_version ? 0 : rt_knob("NX2_READ_NOWAIT", "1");
         __atomic_store_n(&on, mode, __ATOMIC_RELEASE);
     }
     return mode;
