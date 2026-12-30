@@ -154,14 +154,14 @@ int vk_reflex2_available(void) {
            !__atomic_load_n(&r2_dead, __ATOMIC_RELAXED) && vk_reflex2_dll_present();
 }
 
-// Read once a frame: vk_reflex2_wanted runs at every draw via vk_scene_wanted, on the replay thread and helpers.
+// Cached by cfg_version: vk_reflex2_wanted runs at every draw via vk_scene_wanted, on the replay thread and helpers.
 static int setting_on(void) {
-    static uint64_t seen = ~0ull;
+    static unsigned seen = ~0u;
     static int on;
-    uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
-    if (f != __atomic_load_n(&seen, __ATOMIC_RELAXED)) {
+    unsigned v0 = cfg_version();
+    if (__builtin_expect(v0 != __atomic_load_n(&seen, __ATOMIC_RELAXED), 0)) {
         __atomic_store_n(&on, cfg_bool("DKB_REFLEX2"), __ATOMIC_RELAXED);
-        __atomic_store_n(&seen, f, __ATOMIC_RELAXED);
+        __atomic_store_n(&seen, v0, __ATOMIC_RELAXED);
     }
     return __atomic_load_n(&on, __ATOMIC_RELAXED);
 }

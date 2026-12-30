@@ -131,8 +131,6 @@ static int has_linear_derivatives;
 void vk_fsr4_linear_derivatives(int enabled) { has_linear_derivatives = enabled; }
 #endif
 
-static uint64_t frames_now(void) { return __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED); }
-
 // The library's messages (ffxCreateContextDescUpscale.fpMessage). wchar_t is 16 bits wide on Windows and 32 on Linux,
 // and the text is ASCII either way.
 static void on_message(uint32_t type, const wchar_t *message) {
@@ -303,12 +301,12 @@ static int usable(void) {
 
 // The setting is read once a frame (the draws ask for it thousands of times).
 int vk_fsr4_wanted(void) {
-    static uint64_t seen = ~0ull;
+    static unsigned seen = ~0u;
     static int chosen;
-    uint64_t f = frames_now();
-    if (f != __atomic_load_n(&seen, __ATOMIC_RELAXED)) {
+    unsigned v0 = cfg_version();
+    if (__builtin_expect(v0 != __atomic_load_n(&seen, __ATOMIC_RELAXED), 0)) {
         __atomic_store_n(&chosen, !strcmp(cfg_value("DKB_UPSCALER"), "fsr4"), __ATOMIC_RELAXED);
-        __atomic_store_n(&seen, f, __ATOMIC_RELAXED);
+        __atomic_store_n(&seen, v0, __ATOMIC_RELAXED);
     }
     return __atomic_load_n(&chosen, __ATOMIC_RELAXED) && !__atomic_load_n(&G.failed, __ATOMIC_RELAXED) && usable();
 }

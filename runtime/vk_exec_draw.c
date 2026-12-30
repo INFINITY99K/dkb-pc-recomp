@@ -227,6 +227,11 @@ typedef struct { const GfxShaderRes *r; VkDescSlot *o; int st, img; uint32_t cnt
 // cost). psig: the same for the last push per set number; a push equal to it under the same layout is not recorded
 // again (the descriptors stay bound across pipeline binds of that layout).
 #define DS_SIG_BYTES (MAX_DESC * sizeof(VkDescSlot))
+#define DS_WAYS 4
+#define CPM_N 32
+#define CSM_N 16
+#define C1_SETS 4
+#define C1_WAYS 4
 
 // DKB_BIND_STATS: which input of bind_sig's header differs from the previous draw's, one counter per field, plus why
 // the body compare ran. A field that differs on most draws names what forces the rebuild that DKB_BIND_SKIP cannot
@@ -285,8 +290,27 @@ enum { DP_PASS, DP_SHADER, DP_PIPE, DP_STATE, DP_SIG, DP_UBO, DP_SSBO, DP_TEX, D
 // The recent pipelines a context found, by shader pair (DrawCtx PM): a draw whose state is one of them takes its
 // pipeline without vk_pipeline.c's lock, which every lookup holds (graphics). The slices of a pass look up at once:
 // with six replay threads a sliced draw spent 500 ns in the pipeline section against 134 with two.
-#define PM_SETS 32
+#define PM_SETS 64
 #define PM_WAYS 4
+
+// Compact non-dynamic pipeline key (72 bytes = 9 uint64_t) used when vk_pipeline_all_dynamic() is true: excludes
+// vertex attributes/streams, polygon, depth/stencil, channel mask, multisample and non-SRC1 blend state so PM hits
+// across per-draw dynamic state changes without falling into vk_pipeline_graphics_async / P.lock.
+typedef struct {
+    const GfxShader *vs, *fs, *gs;
+    int32_t color_fmt[8];
+    int32_t depth_fmt;
+    uint32_t alpha_ref_bits;
+    uint8_t samples;
+    uint8_t prim_key;
+    uint8_t depth_minus_w;
+    uint8_t feedback;
+    uint8_t alpha_func;
+    uint8_t logic_op;
+    uint8_t dsb;
+    uint8_t pad;
+} PmKey;
+_Static_assert(sizeof(PmKey) == 72, "PmKey must be 72 bytes (9 uint64_t) with no uninitialized padding");
 
 // DKB_DRAW_MERGE (vk_exec_draw_merge): at most MERGE_MAX draws go into one instanced draw. Their c4 blocks of
 // MERGE_BLOCK bytes fill 64 KiB, all the shaders' c4 array (vec4[4096]) can index; a device whose maxUniformBufferRange
@@ -341,8 +365,9 @@ typedef struct {
     uint64_t serial;
     uint32_t gen, tex_serial, pipe_serial;
     uint64_t tex[3][32], img[3][32];
-    uint8_t geometry_input;
-    VkPipeState pipe;
+    uint8_t geometry_input, tex_hi[3], img_hi[3];
+    uint32_t vattr[16];
+    int32_t color_fmt[8];
 } MemoKey;
 
 // Depth twins (twin_prepare): the twins the replay thread keeps, and those a sliced pass's slices sample, by value:
@@ -360,7 +385,7 @@ typedef struct DrawCtx {
     const Nvn2C0Layout *c0_lay;
     CbRes *cur;
     uint64_t cur_fence;
-    struct { uint32_t n[2], pn[2]; uint8_t sig[2][DS_SIG_BYTES], psig[2][DS_SIG_BYTES]; } DS;
+    struct { uint32_t n[2][DS_WAYS], pn[2]; uint64_t h[2][DS_WAYS]; uint8_t sig[2][DS_WAYS][DS_SIG_BYTES], psig[2][DS_SIG_BYTES]; } DS;
     nvn_hmap rs_lists;                // VkPipeInfo pointer -> RsList, until shutdown
     const VkPipeInfo *rs_last;        // the last lookup
     const RsList *rs_last_l;
@@ -383,19 +408,38 @@ typedef struct DrawCtx {
     // Per-stage feedback_scan memos (0 vertex, 1 fragment, 2 geometry) so native GS draws do not thrash one slot.
     // fb_memo, TW_MEMO and tw_cmp key by GfxShader pointer: the shaders gfx_shader_get returns live for the process
     // (vk_pipeline.c), and gfx_shader_drop_memory, the only free, is the shader probes', which replay no draws.
-    struct { const VkExec *ex; const GfxShader *sh; uint64_t desc; uint32_t tser, pass, sg, mask; } fb_memo[3];
+    struct {
+        const VkExec *ex;
+        const GfxShader *sh;
+        uint64_t desc;
+        uint32_t tser, pass, sg, mask;
+        uint8_t nst;
+        uint64_t h[8], tok[8];
+        uint32_t tgen[8];
+    } fb_memo[3];
     // twin_prepare memo and per-shader compare-sampler presence cache (64-entry direct-mapped).
     struct { int valid; const VkExec *ex; const GfxShader *vs, *fs; uint64_t desc; uint32_t tser, pass, sg; int twv_n; } TW_MEMO;
     struct { const GfxShader *sh; int8_t has; } tw_cmp[64];
     struct { int on, valid, has_fs, has_gs; MemoKey k; const GfxShader *vs, *fs, *gs; } SM;
-    // The pipeline memo (draw_impl): the last draw's state and pipeline, and the recent ones by shader pair (PM_SETS
-    // sets of PM_WAYS, replaced in turn).
+    // Per-context compute shader and compute pipeline memos (skipping answers_for/shader_tab and vk_pipeline_compute).
     struct {
-        int on, valid;
+        uint64_t serial, desc;
+        uint32_t gen, cs_tser, mask;
+        uint64_t tex[32], img[32];
+        const GfxShader *cs;
+    } CSM[CSM_N];
+    struct { const GfxShader *cs; const VkPipeInfo *info; VkPipeline pipe; } CPM[CPM_N];
+    uint32_t cs_tex_serial;
+    // The pipeline memo (draw_impl): the last draw's state and pipeline, and the recent ones by shader pair (PM_SETS
+    // sets of PM_WAYS, replaced in turn). When vk_pipeline_all_dynamic() is true, pway/pk key on PmKey (72 B).
+    struct {
+        int on, valid, pk_valid, all_dyn;
         uint32_t pipe_serial;
         VkPipeState s;
+        PmKey pk;
         const VkPipeInfo *info;
         struct { VkPipeState s; const VkPipeInfo *info; } way[PM_SETS][PM_WAYS];
+        struct { PmKey pk; const VkPipeInfo *info; } pway[PM_SETS][PM_WAYS];
         uint8_t next[PM_SETS];
     } PM;
     struct {
@@ -419,7 +463,8 @@ typedef struct DrawCtx {
     struct {
         VkPipeline pipe[2];                  // bound per bind point: 0 graphics, 1 compute
         VkPipeState st;                      // the state vk_pipeline_set_dynamic last recorded
-        int st_valid, st_is_pm;              // st_is_pm: B.st equals current PM.s (cleared when either changes)
+        int st_valid, st_is_pm, st_serial_ok;   // st_is_pm: B.st equals current PM.s; st_serial_ok: B.st matches ex->pipe at st_pipe_serial
+        uint32_t st_pipe_serial;
         VkBuffer vb[17];                     // vertex buffers last bound
         VkDeviceSize vo[17], vsz[17], vstr[17];
         int vcls[17];                        // their pool class and pool record, for the census
@@ -446,13 +491,23 @@ typedef struct DrawCtx {
                  uint32_t roots[NVN2_ROOT_TABLES][NVN2_ROOT_WORDS]; } c0_in[4];   // what c0_fill read for c0[k]
         VkPipelineLayout ds_layout;          // graphics layout the sets below were last pushed or bound with
         VkDescriptorSet ds_bound[2];         // allocated set bound per set number (0: none or pushed since)
-        VkDescriptorSet ds_last[2];          // last allocated and written set per set number, contents in DS
-        VkDescriptorSetLayout ds_last_layout[2];
+        VkDescriptorSet ds_last[2][DS_WAYS]; // 4-way cache of allocated and written sets per set number, contents in DS
+        VkDescriptorSetLayout ds_last_layout[2][DS_WAYS];
+        uint8_t ds_last_next[2];
         int ds_pushed[2];                    // set number holds the push of DS.psig under ds_layout
         uint32_t ds_dyn[2][VK_DYN_UBO_MAX];  // dynamic offsets ds_bound[s] was bound with (DKB_DYN_UBO)
         uint32_t ds_ndyn[2];
         int res_valid;                       // the graphics sets bound hold what the inputs in RS give (bind_resources)
         float jit[2];                        // the DLSS jitter the recorded viewport carries (vk_dlss_jitter)
+        // NVN 2 immutable compiler constants (slot 1) uploaded to this submission's scratch; 4-way prevents self-eviction.
+        struct { const uint8_t *src; uint32_t len; VkBuffer buf; VkDeviceSize off; } c1_cache[C1_SETS][C1_WAYS];
+        uint8_t c1_next[C1_SETS];
+        uint16_t c1_mask;
+        // Root table 0 (slot 17) last 256-byte block per stage kind (0 graphics, 1 compute).
+        uint8_t r17[2][256];
+        VkBuffer r17_buf[2];
+        VkDeviceSize r17_off[2];
+        uint8_t r17_valid[2];
     } B;
     // DKB_BIND_STATS counters (bind_stats).
     struct {
@@ -526,8 +581,9 @@ typedef struct DrawCtx {
     VkDescSlot bind_d[MAX_DESC];
     VkBufferView bind_bv[MAX_DESC];
     TexPend bind_tp[MAX_BINDINGS];
-    // descriptor_state: the descriptor tables, mappings and slot generation the descriptor serial was last bumped for.
-    struct { const VkExec *ex; dpool_ref tex, samp; uint64_t pool_gen; uint32_t slots_gen, fe_gen; int keep; } desc_last;
+    // descriptor_state: the descriptor tables, mappings and slot generation the descriptor serial was last bumped for,
+    // plus hoisted texture-lookup generations for tex_info_hit/tex_info.
+    struct { const VkExec *ex; dpool_ref tex, samp; uint64_t pool_gen; uint32_t slots_gen, fe_gen, ep, samp_gen, sc_gen; int keep, td_on; } desc_last;
     SkipList skip_vs, skip_fs, skip_cs;
     uint64_t wait_frame, wait_left_ns;   // prepare_draw: the frame the full-screen wait budget belongs to, what is left
     struct { int on, filtered; uint64_t filter; unsigned records; } GCL;   // geometry_context_log; on -1: not read yet
@@ -696,19 +752,26 @@ static inline void reset_cb_state(DrawCtx *dc) {
     // Every large payload buffer in dc->B (c0[4], c0_in[4], support, st, vb/vo/vsz/vstr/vin, ib, ds_dyn) is guarded by
     // its validity flag or bound handle; clearing only the flags avoids a ~23 KiB memset at every slice and split.
     dc->B.pipe[0] = dc->B.pipe[1] = VK_NULL_HANDLE;
-    dc->B.st_valid = 0, dc->B.st_is_pm = 0;
+    dc->B.st_valid = 0, dc->B.st_is_pm = 0, dc->B.st_serial_ok = 0;
     dc->B.vb_valid = 0, dc->B.vb_dirty = 0, dc->B.vstr_dirty = 0;
     dc->B.ib_valid = 0;
     dc->B.sup_valid = 0;
     dc->B.c0_valid[0] = dc->B.c0_valid[1] = dc->B.c0_valid[2] = dc->B.c0_valid[3] = 0;
     dc->B.ds_layout = VK_NULL_HANDLE;
     dc->B.ds_bound[0] = dc->B.ds_bound[1] = VK_NULL_HANDLE;
-    dc->B.ds_last[0] = dc->B.ds_last[1] = VK_NULL_HANDLE;
-    dc->B.ds_last_layout[0] = dc->B.ds_last_layout[1] = VK_NULL_HANDLE;
+    for (int s = 0; s < 2; s++) {
+        dc->B.ds_last_next[s] = 0;
+        for (int w = 0; w < DS_WAYS; w++) {
+            dc->B.ds_last[s][w] = VK_NULL_HANDLE;
+            dc->B.ds_last_layout[s][w] = VK_NULL_HANDLE;
+        }
+    }
     dc->B.ds_pushed[0] = dc->B.ds_pushed[1] = 0;
     dc->B.ds_ndyn[0] = dc->B.ds_ndyn[1] = 0;
     dc->B.res_valid = 0;
     dc->B.jit[0] = dc->B.jit[1] = 0;
+    dc->B.c1_mask = 0;
+    dc->B.r17_valid[0] = dc->B.r17_valid[1] = 0;
 }
 
 void vk_exec_draw_new_cb(VkExec *ex) {
@@ -1572,6 +1635,8 @@ static void dummies_init(void) {
 static void kept_release(DrawCtx *dc, VkCtx *c) {
     nvn_hm_clear(&dc->rs_lists, free);
     dc->rs_last = NULL, dc->rs_last_l = NULL;
+    memset(dc->CPM, 0, sizeof dc->CPM);
+    memset(dc->CSM, 0, sizeof dc->CSM);
     for (int i = 0; i < nspare_pool; i++) vkDestroyDescriptorPool(c->device, spare_pool[i], NULL);
     for (int i = 0; i < nspare_chunk; i++) vmaDestroyBuffer(c->vma, spare_chunk[i].buf, spare_chunk[i].alloc);
     nspare_pool = nspare_chunk = 0;
@@ -2080,6 +2145,68 @@ static const uint8_t *native_gs_control(DrawCtx *dc, const uint8_t *ctl, const u
 // *present: the program has this stage. Returns NULL when it has not or the translation failed. pending (graphics
 // stages, vk_pipeline_async_on): a shader not translated yet is queued and NULL returned with *pending = 1. await: a
 // shader queued earlier is waited for (gfx_shader_await) instead.
+// Shared cross-worker cache of translated GfxShader pointers keyed by (prog serial, stage, ctl, code, len, answers).
+// Slices have separate DrawCtx shader_tab tables, so during destruction bursts all 8 threads otherwise miss on the same
+// new program stages and re-run build_code_hash (malloc + memcpy + SHA-256) in gfx_shader_get_async().
+#define SS_SHARDS 16
+#define SS_SETS 256
+typedef struct {
+    uint64_t serial, hash;
+    const uint8_t *ctl, *code;
+    uint32_t len;
+    int stage;
+    GfxShaderAnswers a;
+    const GfxShader *s;
+} SharedShaderEnt;
+
+#if !HELPER_COPY
+static struct {
+    PlatMutex lock;
+    SharedShaderEnt ent[SS_SETS];
+} ss_tab[SS_SHARDS];
+static uint32_t ss_ready;
+static PlatOnce ss_once = PLAT_ONCE_INIT;
+static void ss_init(void *p) {
+    (void)p;
+    for (int i = 0; i < SS_SHARDS; i++) plat_mutex_init(&ss_tab[i].lock);
+    __atomic_store_n(&ss_ready, 1, __ATOMIC_RELEASE);
+}
+
+const GfxShader *vk_exec_shared_shader_get(uint64_t serial, int st, const uint8_t *ctl, const uint8_t *code,
+                                           uint32_t len, uint64_t h, const GfxShaderAnswers *a) {
+    if (!serial || !__atomic_load_n(&ss_ready, __ATOMIC_ACQUIRE)) return NULL;
+    uint64_t idx = (h ^ h >> 29);
+    uint32_t sh = (uint32_t)(idx & (SS_SHARDS - 1));
+    uint32_t slot = (uint32_t)((idx >> 4) & (SS_SETS - 1));
+    const GfxShader *s = NULL;
+    plat_mutex_lock_shared(&ss_tab[sh].lock);
+    const SharedShaderEnt *e = &ss_tab[sh].ent[slot];
+    if (e->s && e->hash == h && e->serial == serial && e->stage == st && e->ctl == ctl && e->code == code &&
+        e->len == len && !memcmp(&e->a, a, sizeof *a))
+        s = e->s;
+    plat_mutex_unlock_shared(&ss_tab[sh].lock);
+    return s;
+}
+
+void vk_exec_shared_shader_put(uint64_t serial, int st, const uint8_t *ctl, const uint8_t *code, uint32_t len,
+                               uint64_t h, const GfxShaderAnswers *a, const GfxShader *s) {
+    if (!serial || !s) return;
+    if (!__atomic_load_n(&ss_ready, __ATOMIC_ACQUIRE)) plat_once(&ss_once, ss_init, NULL);
+    uint64_t idx = (h ^ h >> 29);
+    uint32_t sh = (uint32_t)(idx & (SS_SHARDS - 1));
+    uint32_t slot = (uint32_t)((idx >> 4) & (SS_SETS - 1));
+    plat_mutex_lock(&ss_tab[sh].lock);
+    ss_tab[sh].ent[slot] = (SharedShaderEnt){.serial = serial, .hash = h, .ctl = ctl, .code = code, .len = len,
+                                             .stage = st, .a = *a, .s = s};
+    plat_mutex_unlock(&ss_tab[sh].lock);
+}
+#else
+extern const GfxShader *vk_exec_shared_shader_get(uint64_t serial, int st, const uint8_t *ctl, const uint8_t *code,
+                                                  uint32_t len, uint64_t h, const GfxShaderAnswers *a);
+extern void vk_exec_shared_shader_put(uint64_t serial, int st, const uint8_t *ctl, const uint8_t *code, uint32_t len,
+                                      uint64_t h, const GfxShaderAnswers *a, const GfxShader *s);
+#endif
+
 static const GfxShader *shader_for(VkExec *ex, int st, int *present, int *pending, int await) {
     DrawCtx *const dc = DC_OF(ex);
     const uint8_t *ctl, *code;
@@ -2101,8 +2228,9 @@ static const GfxShader *shader_for(VkExec *ex, int st, int *present, int *pendin
     uint64_t serial = ex->prog->serial;
     answers_for(ex, st, ctl, slot_mask_of(dc, serial, st), &a);
     ShaderEnt *set = NULL;
+    uint64_t h = 0;
     if (serial) {
-        uint64_t h = (serial * 0x9E3779B97F4A7C15ull ^ (uint64_t)st) ^ nvn_hm_hash(&a, sizeof a);   // a is zero-padded
+        h = (serial * 0x9E3779B97F4A7C15ull ^ (uint64_t)st) ^ nvn_hm_hash(&a, sizeof a);   // a is zero-padded
         set = dc->shader_tab[(h ^ h >> 29) & (SHADER_SETS - 1)];
         for (int w = 0; w < SHADER_WAYS && set[w].used; w++) {
             ShaderEnt *e = &set[w];
@@ -2113,6 +2241,15 @@ static const GfxShader *shader_for(VkExec *ex, int st, int *present, int *pendin
                 set[0] = hit;
             }
             return set[0].s;
+        }
+        if (!origin) {
+            const GfxShader *ss = vk_exec_shared_shader_get(serial, st, ctl, code, len, h, &a);
+            if (ss) {
+                slot_mask_learn(dc, serial, st, ss);
+                memmove(&set[1], &set[0], (SHADER_WAYS - 1) * sizeof *set);
+                set[0] = (ShaderEnt){.serial = serial, .stage = st, .used = 1, .a = a, .s = ss};
+                return ss;
+            }
         }
     }
     int gs = st == NVN_STAGE_VS ? GFX_STAGE_VS : st == NVN_STAGE_FS ? GFX_STAGE_FS :
@@ -2128,6 +2265,7 @@ static const GfxShader *shader_for(VkExec *ex, int st, int *present, int *pendin
     if (!s) warn_once(W_SHADER, "a stage %d shader of program %llu failed to translate: draws with it are skipped", st,
                       (unsigned long long)serial);
     else if (set) {   // in front, the least recently used way drops out
+        if (!origin) vk_exec_shared_shader_put(serial, st, ctl, code, len, h, &a, s);
         memmove(&set[1], &set[0], (SHADER_WAYS - 1) * sizeof *set);
         set[0] = (ShaderEnt){.serial = serial, .stage = st, .used = 1, .a = a, .s = s};
     }
@@ -2363,16 +2501,44 @@ static VkDescriptorBufferInfo c0_info(VkExec *ex, int st) {
         }
         return (VkDescriptorBufferInfo){dc->B.c0_buf[k], dc->B.c0_off[k], VK_C0_BYTES};
     }
+    if (st == NVN_STAGE_CS) {
+        typeof(dc->B.c0_in[0]) *ci = &dc->B.c0_in[2];
+        if (dc->c0_lay) {
+            const Nvn2C0Layout *l = dc->c0_lay;
+            if (!nvn2_c0_valid(l, VK_C0_BYTES)) rt_fatal("vk: invalid NVN 2 compute parameter-block layout");
+            int same = dc->B.c0_valid[2] && ci->has_lay && !memcmp(&ci->lay, l, sizeof *l) &&
+                       (!l->ssbos || !memcmp(ci->ssbo, ex->ssbo[st], l->ssbos * sizeof ci->ssbo[0])) &&
+                       (!l->ubos || !memcmp(ci->ubo, ex->ubo[st], l->ubos * sizeof ci->ubo[0]));
+            for (unsigned i = 0; same && i < NVN2_ROOT_TABLES; i++)
+                if (l->roots[i] && memcmp(ci->roots[i], ex->push[1][i], 4u * l->roots[i])) same = 0;
+            if (same) return (VkDescriptorBufferInfo){dc->B.c0_buf[2], dc->B.c0_off[2], VK_C0_BYTES};
+            ci->has_lay = 1, ci->lay = *l;
+            if (l->ssbos) memcpy(ci->ssbo, ex->ssbo[st], l->ssbos * sizeof ci->ssbo[0]);
+            if (l->ubos) memcpy(ci->ubo, ex->ubo[st], l->ubos * sizeof ci->ubo[0]);
+            for (unsigned i = 0; i < NVN2_ROOT_TABLES; i++)
+                if (l->roots[i]) memcpy(ci->roots[i], ex->push[1][i], 4u * l->roots[i]);
+        } else {
+            int same = dc->B.c0_valid[2] && !ci->has_lay && !memcmp(ci->dim, dc->c0_dim, sizeof ci->dim) &&
+                       !memcmp(ci->ssbo, ex->ssbo[st], sizeof ci->ssbo) && !memcmp(ci->ubo, ex->ubo[st], sizeof ci->ubo);
+            if (same) return (VkDescriptorBufferInfo){dc->B.c0_buf[2], dc->B.c0_off[2], VK_C0_BYTES};
+            ci->has_lay = 0;
+            memcpy(ci->dim, dc->c0_dim, sizeof ci->dim);
+            memcpy(ci->ssbo, ex->ssbo[st], sizeof ci->ssbo);
+            memcpy(ci->ubo, ex->ubo[st], sizeof ci->ubo);
+        }
+        uint8_t tmp[VK_C0_BYTES];
+        c0_fill(dc, tmp, st, ex->ssbo[st], ex->ubo[st], dc->c0_dim, dc->c0_binst);
+        if (!dc->B.c0_valid[2] || memcmp(tmp, dc->B.c0[2], VK_C0_BYTES)) {
+            memcpy(scratch(ex, VK_C0_BYTES, &dc->B.c0_buf[2], &dc->B.c0_off[2]), tmp, VK_C0_BYTES);
+            memcpy(dc->B.c0[2], tmp, VK_C0_BYTES);
+            dc->B.c0_valid[2] = 1;
+        }
+        return (VkDescriptorBufferInfo){dc->B.c0_buf[2], dc->B.c0_off[2], VK_C0_BYTES};
+    }
     typeof(dc->B.c0_in[0]) in;
     memset(&in, 0, sizeof in);
     memcpy(in.ssbo, ex->ssbo[st], sizeof in.ssbo);
-    if (st == NVN_STAGE_CS) memcpy(in.ubo, ex->ubo[st], sizeof in.ubo), memcpy(in.dim, dc->c0_dim, sizeof in.dim);
-    else in.binst = dc->c0_binst;
-    if (st == NVN_STAGE_CS && dc->c0_lay) {
-        in.lay = *dc->c0_lay, in.has_lay = 1;
-        for (unsigned i = 0; i < NVN2_ROOT_TABLES; i++)
-            memcpy(in.roots[i], ex->push[1][i], 4u * dc->c0_lay->roots[i]);
-    }
+    in.binst = dc->c0_binst;
     if (dc->B.c0_valid[k] && !memcmp(&in, &dc->B.c0_in[k], sizeof in))
         return (VkDescriptorBufferInfo){dc->B.c0_buf[k], dc->B.c0_off[k], VK_C0_BYTES};
     dc->B.c0_in[k] = in;
@@ -2474,12 +2640,22 @@ static VkDescriptorBufferInfo ubo_info(VkExec *ex, int st, int slot) {
             memcpy(&c1, ctl + 0x700, 4);
             if (c1 < len && bind_range(ex, (uint64_t)(uintptr_t)code + c1, len - c1, align, max, VK_MUSE_UBO, 0, 0, &bi))
                 return bi;
-            if (c1 < len && len - c1 <= max) {   // NVN 2 stages: the lowered code (nvn2_lower.cpp) is host memory
+            if (c1 < len && len - c1 <= max) {   // NVN 2 stages: the lowered code (nvn2_lower.cpp) is immutable host memory
+                const uint8_t *src = code + c1;
+                uint32_t n = len - c1;
+                uint32_t set = (uint32_t)(((uintptr_t)src >> 4) * 0x9e3779b1u) & (C1_SETS - 1);
+                for (uint32_t w = 0; w < C1_WAYS; w++) {
+                    if ((dc->B.c1_mask >> (set * C1_WAYS + w) & 1) && dc->B.c1_cache[set][w].src == src &&
+                        dc->B.c1_cache[set][w].len == n)
+                        return (VkDescriptorBufferInfo){dc->B.c1_cache[set][w].buf, dc->B.c1_cache[set][w].off, n};
+                }
                 VkBuffer b;
                 VkDeviceSize o;
-                dc->RS.volatile_ = 1;
-                memcpy(scratch(ex, len - c1, &b, &o), code + c1, len - c1);
-                return (VkDescriptorBufferInfo){b, o, len - c1};
+                memcpy(scratch(ex, n, &b, &o), src, n);
+                uint32_t w = dc->B.c1_next[set]++ & (C1_WAYS - 1);
+                dc->B.c1_cache[set][w] = (typeof(dc->B.c1_cache[0][0])){src, n, b, o};
+                dc->B.c1_mask |= (uint16_t)(1u << (set * C1_WAYS + w));
+                return (VkDescriptorBufferInfo){b, o, n};
             }
         }
     } else if (slot == 17 && st != NVN_STAGE_GS) {
@@ -2495,8 +2671,10 @@ static VkDescriptorBufferInfo ubo_info(VkExec *ex, int st, int slot) {
         blk.u[22] = (uint32_t)(w - 1), blk.u[23] = (uint32_t)(h - 1);
         int k = st == NVN_STAGE_CS;
         if (k) memset(&blk, 0, sizeof blk);
-        for (int i = 0; i < 64; i++)
-            if (ex->push_set[k][0] >> i & 1) blk.u[i] = ex->push[k][0][i];
+        for (uint64_t m = ex->push_set[k][0]; m; m &= m - 1) {
+            int i = __builtin_ctzll(m);
+            blk.u[i] = ex->push[k][0][i];
+        }
         if (!k && ex->upscale_stage == VK_UPSCALE_STAGE_POST && vk_pre_tonemap_active() && ex->pre_guest_w &&
             ex->pre_guest_h && (ex->pass_w != ex->pre_guest_w || ex->pass_h != ex->pre_guest_h) &&
             vk_exec_pre_tonemap(ex)->active &&
@@ -2506,11 +2684,15 @@ static VkDescriptorBufferInfo ubo_info(VkExec *ex, int st, int slot) {
             blk.u[22] = (uint32_t)(w > 1.0f ? w - 1.0f : 0.0f);
             blk.u[23] = (uint32_t)(h > 1.0f ? h - 1.0f : 0.0f);
         }
-        VkBuffer b;
-        VkDeviceSize o;
-        dc->RS.volatile_ = 1;
-        memcpy(scratch(ex, sizeof blk, &b, &o), &blk, sizeof blk);
-        return (VkDescriptorBufferInfo){b, o, sizeof blk};
+        dc->RS.volatile_ = 1;   // rs_list does not track push[0][0] or pass_w/h
+        if (!dc->B.r17_valid[k] || memcmp(dc->B.r17[k], &blk, sizeof blk)) {
+            VkBuffer b;
+            VkDeviceSize o;
+            memcpy(scratch(ex, sizeof blk, &b, &o), &blk, sizeof blk);
+            memcpy(dc->B.r17[k], &blk, sizeof blk);
+            dc->B.r17_buf[k] = b, dc->B.r17_off[k] = o, dc->B.r17_valid[k] = 1;
+        }
+        return (VkDescriptorBufferInfo){dc->B.r17_buf[k], dc->B.r17_off[k], sizeof blk};
     } else if (slot >= 3 && slot - 3 < 18) {
         if (slot == 4 && dc->MR.took && st <= NVN_STAGE_FS && dc->MR.c4[st].buffer) {   // a merged run (merge_pick)
             dc->RS.volatile_ = 1;   // the copy is this draw's alone: the next draw builds its sets again
@@ -2650,14 +2832,40 @@ static p_bind_buf guarded_storage_binding(const VkExec *ex, int st, const GfxSha
     if (st != NVN_STAGE_CS || !dc->c0_lay) return b;
     if (r->cbuf_slot == 0) {
         if (!c0_on() || off > VK_C0_BYTES - 8) return b;
+        const Nvn2C0Layout *l = dc->c0_lay;
+        if (!nvn2_c0_valid(l, VK_C0_BYTES)) rt_fatal("vk: invalid NVN 2 compute parameter-block layout");
+        size_t ub = nvn2_c0_part(l, 1), sb = nvn2_c0_part(l, 2), end = nvn2_c0_part(l, 3);
+        if (off + 8 <= 0x10 || off >= end) return b;
+        if (off >= ub && off < sb && (off - ub) % 16 == 0) {
+            const p_bind_buf *u = &ex->ubo[st][(off - ub) / 16];
+            b.addr = u->addr, b.size = (uint32_t)u->size;
+            return b;
+        }
+        if (off >= sb && off < end && (off - sb) % 16 == 0) {
+            const p_bind_buf *s = &ex->ssbo[st][(off - sb) / 16];
+            b.addr = s->addr, b.size = (uint32_t)s->size;
+            return b;
+        }
+        if (off >= 0x10 && off + 8 <= ub) {
+            size_t at = 0x10;
+            for (unsigned i = 0; i < NVN2_ROOT_TABLES; i++) {
+                size_t len = 4u * l->roots[i], pad = ((l->roots[i] + 3u) & ~3u) * 4u;
+                if (off >= at && off + 8 <= at + len) {
+                    memcpy(&b.addr, (const uint8_t *)ex->push[1][i] + (off - at), 8);
+                    return b;
+                }
+                if (off >= at + len && off + 8 <= at + pad) return b;
+                at += pad;
+            }
+        }
+        // Fallback for any read straddling a root table or typed buffer entry boundary.
         uint8_t bank[VK_C0_BYTES];
         c0_fill(dc, bank, st, ex->ssbo[st], ex->ubo[st], dc->c0_dim, dc->c0_binst);
         memcpy(&b.addr, bank + off, 8);
-        size_t ub = nvn2_c0_part(dc->c0_lay, 1), end = nvn2_c0_part(dc->c0_lay, 3);
         if (off >= ub && off < end && (off - ub) % 16 == 0) {
             uint32_t bytes;
             memcpy(&bytes, bank + off + 8, 4);
-            b.size = bytes;   // preserve a typed table's declared extent, not the remainder of its pool
+            b.size = bytes;
         }
     } else if (r->cbuf_slot == 1 && ex->prog) {
         const uint8_t *ctl, *code;
@@ -2842,11 +3050,22 @@ static uint32_t feedback_scan(VkExec *ex, const GfxShader *fs) {
         uint32_t sg = dc->desc_last.slots_gen;
         typeof(dc->fb_memo[0]) *fm = &dc->fb_memo[st];
         if (!skip_memo && fm->ex == ex && fm->sh == fs && fm->tser == tser && fm->pass == ex->pass_serial &&
-            fm->desc == dc->descriptor_serial && fm->sg == sg)
-            return fm->mask;
+            fm->desc == dc->descriptor_serial) {
+            if (fm->sg == sg) return fm->mask;
+            if (fm->nst <= 8) {
+                int ok = 1;
+                for (uint8_t i = 0; i < fm->nst; i++) {
+                    if (!slot_still(ex, &fm->tgen[i], fm->tok[i], fm->h[i], sg)) { ok = 0; break; }
+                }
+                if (ok) return fm->sg = sg, fm->mask;
+            }
+        }
         const GfxShaderRes *res;
         int n = gfx_shader_resources(fs, GFX_RES_TEX, &res);
         uint32_t m = 0;
+        uint64_t fh[8], ftok[8];
+        uint32_t ftgen[8];
+        uint8_t nst = 0;
         if (n) {
             uint32_t gen = sg;
             int memo = skip_memo ? 0 : td_mode(), locked = 0;
@@ -2863,6 +3082,8 @@ static uint32_t feedback_scan(VkExec *ex, const GfxShader *fs) {
                             if (memcmp(&c, &f->r, sizeof c))
                                 rt_fatal("vk_exec: feedback memo of handle %#llx differs from a lookup", (unsigned long long)h);
                         }
+                        if (nst < 8) fh[nst] = h, ftok[nst] = f->tok, ftgen[nst] = f->gen, nst++;
+                        else nst = 9;
                         m |= attached_as(ex, &f->r);
                         continue;
                     }
@@ -2870,12 +3091,23 @@ static uint32_t feedback_scan(VkExec *ex, const GfxShader *fs) {
                     if (!locked) vk_texture_lock(), locked = 1;
                     SubRange sr = sampled_sub(ex, h);
                     m |= attached_as(ex, &sr);
-                    if (tok) *f = (typeof(*f)){.context = dc->descriptor_serial, .h = h, .tok = tok, .gen = gen, .r = sr};
-                    else f->h = 0;
+                    if (tok) {
+                        *f = (typeof(*f)){.context = dc->descriptor_serial, .h = h, .tok = tok, .gen = gen, .r = sr};
+                        if (nst < 8) fh[nst] = h, ftok[nst] = tok, ftgen[nst] = gen, nst++;
+                        else nst = 9;
+                    } else {
+                        f->h = 0, nst = 9;
+                    }
                 }
             if (locked) vk_texture_unlock();
         }
-        *fm = (typeof(*fm)){ex, fs, dc->descriptor_serial, tser, ex->pass_serial, sg, m};
+        fm->ex = ex, fm->sh = fs, fm->desc = dc->descriptor_serial, fm->tser = tser, fm->pass = ex->pass_serial;
+        fm->sg = sg, fm->mask = m, fm->nst = nst;
+        if (nst <= 8) {
+            memcpy(fm->h, fh, sizeof(uint64_t) * nst);
+            memcpy(fm->tok, ftok, sizeof(uint64_t) * nst);
+            memcpy(fm->tgen, ftgen, sizeof(uint32_t) * nst);
+        }
         return m;
     }
     dc->fb_memo[0].sh = dc->fb_memo[1].sh = dc->fb_memo[2].sh = NULL;
@@ -3113,17 +3345,14 @@ static VkImageView get_sidecar_view(const VkTexImage *sc, const view_t *v, int h
     return vk_sidecar_view_swz(sc->image, vt, sc->format, aspect, l0, nl, y0, ny, sw);
 }
 
-// The memo hit of tex_info_lookup without the texture lock, for the slices of a parallel pass (vk_exec.c par_record):
-// every slice thread has its own memo, and the hit reads nothing the lock guards (slot_still takes it itself when the
-// global generation moved). With four threads taking the lock for every texture of every draw, the threads spent their
-// time handing it to each other and the replay got slower than on one thread. 0: not a plain hit, take the lock.
+// The memo hit of tex_info_lookup without the texture lock: every recording thread (slice and main) has its own memo,
+// and the hit reads nothing the lock guards (slot_still takes it itself only when the global generation moved).
+// Caller hoists descriptor_state(ex) and (slots_gen, ep, samp_gen, sc_gen, td_on) into dc->desc_last once per
+// bind_resources and guards compare-sampled textures when depth twins are active. 0: not a plain hit, take the lock.
 static int tex_info_hit(VkExec *ex, const GfxShaderRes *r, uint64_t h, int separate, VkDescriptorImageInfo *out) {
     DrawCtx *const dc = DC_OF(ex);
-    // The memo holds the colour view: a compare-sampled texture of a pass with depth twins goes to tex_info.
-    if (!h || td_mode() != 1 || (dc->twv && dc->twv->n && (r->type & 0x400))) return 0;
-    descriptor_state(ex);
-    uint32_t gen = vk_texture_slots_gen(), ep = vk_texture_epoch(), sg = vk_sampler_gen();
-    uint32_t scg = ex->upscale_stage == VK_UPSCALE_STAGE_POST && vk_pre_tonemap_active() ? vk_sidecar_gen() : 0;
+    if (!h || dc->desc_last.td_on != 1) return 0;
+    uint32_t gen = dc->desc_last.slots_gen, ep = dc->desc_last.ep, sg = dc->desc_last.samp_gen, scg = dc->desc_last.sc_gen;
     uint64_t key = td_hash_on()
                        ? (h ^ (uint64_t)r->type << 32 ^ (uint64_t)separate << 48 ^ (uint64_t)ex->upscale_stage << 50) *
                              0x9E3779B97F4A7C15ull
@@ -3480,6 +3709,19 @@ static void twin_prepare(VkExec *ex, const GfxShader *vs, const GfxShader *fs) {
     DrawCtx *const dc = DC_OF(ex);
     if (!ex->in_pass || (!twin_df(VK_FORMAT_R32_SFLOAT) && !twin_df(VK_FORMAT_R16_UNORM))) return;
     int fast = draw_fast_on();
+    // Fast reject before descriptor_state(ex): if both shaders are cached as having no compare samplers, return now.
+    if (fast) {
+        int fs_no = !fs, vs_no = !vs;
+        if (fs) {
+            const typeof(dc->tw_cmp[0]) *tc = &dc->tw_cmp[((uint32_t)((uintptr_t)fs >> 4) * 0x9e3779b1u) >> 26];
+            fs_no = tc->sh == fs && !tc->has;
+        }
+        if (vs) {
+            const typeof(dc->tw_cmp[0]) *tc = &dc->tw_cmp[((uint32_t)((uintptr_t)vs >> 4) * 0x9e3779b1u) >> 26];
+            vs_no = tc->sh == vs && !tc->has;
+        }
+        if (fs_no && vs_no) return;
+    }
     int twv_n = dc->twv ? dc->twv->n : 0;
     uint32_t sg = 0;
     if (fast) {
@@ -4556,7 +4798,6 @@ static void gs_cap_set(GsCap *c, int kind, uint32_t s, const VkDescSlot *d, uint
 static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
     DrawCtx *const dc = DC_OF(ex);
     VkWriteDescriptorSet *const w = dc->bind_w;
-    VkDescSlot *const d = dc->bind_d;
     VkBufferView *const bv = dc->bind_bv;
     if (info->n_bindings > MAX_BINDINGS) rt_fatal("vk: %u descriptor bindings exceed the replay's %d", info->n_bindings, MAX_BINDINGS);
     bind_stats(dc, info);
@@ -4580,6 +4821,17 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
     }
     int fast = draw_fast_on();
     const RsList *rl = fast ? rs_list(ex, info) : NULL;
+    // Compute dispatches with <= 64 descriptors pack into a local slot array so they do not clobber dc->bind_d
+    // or wipe graphics tex_repeat (dc->TR).
+    VkDescSlot cs_d[64];
+    int use_cs_d = 0;
+    if (!gfx) {
+        uint32_t tot = 0;
+        if (rl) tot = rl->nd;
+        else for (uint32_t i = 0; i < info->n_bindings; i++) tot += info->bindings[i].count ? info->bindings[i].count : 1;
+        if (tot <= 64) use_cs_d = 1;
+    }
+    VkDescSlot *const d = use_cs_d ? cs_d : dc->bind_d;
     uint32_t n_sets, lo[2], hi[2], d0[2] = {0, 0};
     int need_w;
     if (rl && rl->binds) {
@@ -4672,17 +4924,17 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
         DP_MARK(DP_SIG);
         ntp = 0;
         DP_MARK(DP_TEX);
-    } else if (!ntp || !gfx) {
+    } else if (!use_cs_d && (!ntp || !gfx)) {
         dc->TR.info = NULL;   // this build writes bind_d without texture lookups: nothing in it is the last build's any more
     }
     if (ntp) {
-        // tex_info looks up with the texture lock held: once for the draw's texture bindings. A slice of a parallel pass
-        // first tries its context's memo without the lock (tex_info_hit) and takes the lock for what is left.
+        // Every recording thread probes its own texture descriptor memo lock-free first (tex_info_hit), acquiring the
+        // texture lock at most once on a miss (or storage image / compare-sampled depth twin).
         DP_MARK(DP_SIG);
-        int slice = IN_SLICE(dc);
-        if (!slice) vk_texture_lock(), tex_locked = 1;
-        descriptor_state(ex);   // the generations and the epoch are read under the lock, before any lookup
+        descriptor_state(ex);
         uint32_t tex_gen = vk_texture_slots_gen(), tex_ep = vk_texture_epoch(), samp_sg = vk_sampler_gen();
+        dc->desc_last.slots_gen = tex_gen, dc->desc_last.ep = tex_ep, dc->desc_last.samp_gen = samp_sg;
+        int twin_on = IN_SLICE(dc) ? (dc->twv && dc->twv->n) : (dc->twin_dispatch || twin_pass == ex->pass_serial);
         for (int t = 0; t < ntp; t++) {
             const TexPend *q = &tp[t];
             for (uint32_t k = 0; k < q->cnt; k++) {
@@ -4690,8 +4942,18 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
                 uint64_t h = 0;
                 if (q->img) h = slot >= 0 && slot < 32 ? ex->img[q->st][slot] : 0;
                 else h = slot >= 0 && slot < 128 ? ex->tex[q->st][slot] : 0;
-                if (!(slice && !q->img && tex_info_hit(ex, q->r, h, q->r->separate, &q->o[k].image)))
-                    tex_info(ex, q->r, h, q->img, q->r->separate, tex_gen, tex_ep, samp_sg, &tex_locked, &q->o[k].image);
+                if (!tex_locked && !q->img && !(twin_on && !q->r->separate && (q->r->type & 0x400)) &&
+                    tex_info_hit(ex, q->r, h, q->r->separate, &q->o[k].image)) {
+                    q->o[k].w[2] = (uint32_t)q->o[k].image.imageLayout;
+                    continue;
+                }
+                if (h && !tex_locked) {
+                    vk_texture_lock(), tex_locked = 1;
+                    descriptor_state(ex);
+                    tex_gen = vk_texture_slots_gen(), tex_ep = vk_texture_epoch(), samp_sg = vk_sampler_gen();
+                    dc->desc_last.slots_gen = tex_gen, dc->desc_last.ep = tex_ep, dc->desc_last.samp_gen = samp_sg;
+                }
+                tex_info(ex, q->r, h, q->img, q->r->separate, tex_gen, tex_ep, samp_sg, &tex_locked, &q->o[k].image);
                 q->o[k].w[2] = (uint32_t)q->o[k].image.imageLayout;   // zero the tail padding
             }
         }
@@ -4811,14 +5073,24 @@ static void bind_resources(VkExec *ex, const VkPipeInfo *info) {
                 }
             }
             if (skip == 2 && ndyn) memcpy(alld + nall, dyn, ndyn * sizeof *dyn), nall += ndyn;
-            VkDescriptorSet set = dc->B.ds_last[s];
-            if (!set || dc->B.ds_last_layout[s] != sl || dc->DS.n[s] != dbytes ||
-                (fast ? !mem_eq_fast(dc->DS.sig[s], ds, dbytes) : memcmp(dc->DS.sig[s], ds, dbytes) != 0)) {
+            uint64_t dh = nvn_hm_hash(ds, dbytes);
+            VkDescriptorSet set = VK_NULL_HANDLE;
+            for (int way = 0; way < DS_WAYS; way++) {
+                if (dc->B.ds_last[s][way] && dc->B.ds_last_layout[s][way] == sl &&
+                    dc->DS.n[s][way] == dbytes && dc->DS.h[s][way] == dh &&
+                    (fast ? mem_eq_fast(dc->DS.sig[s][way], ds, dbytes) : !memcmp(dc->DS.sig[s][way], ds, dbytes))) {
+                    set = dc->B.ds_last[s][way];
+                    break;
+                }
+            }
+            if (!set) {
                 set = alloc_set(ex, sl);
                 write_set(info, s, set, ds, w, i0, i1);
-                dc->B.ds_last[s] = set, dc->B.ds_last_layout[s] = sl, dc->DS.n[s] = dbytes;
-                if (fast) mem_cp_fast(dc->DS.sig[s], ds, dbytes);
-                else memcpy(dc->DS.sig[s], ds, dbytes);
+                int way = dc->B.ds_last_next[s]++ & (DS_WAYS - 1);
+                dc->B.ds_last[s][way] = set, dc->B.ds_last_layout[s][way] = sl;
+                dc->DS.n[s][way] = dbytes, dc->DS.h[s][way] = dh;
+                if (fast) mem_cp_fast(dc->DS.sig[s][way], ds, dbytes);
+                else memcpy(dc->DS.sig[s][way], ds, dbytes);
                 dc->BS.set_new++;
                 dc->RS.cmds++;
             } else {
@@ -4880,7 +5152,7 @@ static void bind_pipeline(VkExec *ex, VkPipelineBindPoint bp, VkPipeline p) {
     }
     ex->recorded++;
     dc->B.pipe[k] = p;   // B.st stays: every replay pipeline has the same dynamic states, which a bind leaves as set
-    if (!k && !dyn_keep_on()) dc->B.st_valid = 0, dc->B.st_is_pm = 0;   // DKB_DYN_KEEP=0: record every state after a bind
+    if (!k && !dyn_keep_on()) dc->B.st_valid = 0, dc->B.st_is_pm = 0, dc->B.st_serial_ok = 0;   // DKB_DYN_KEEP=0: record every state after a bind
 }
 
 static void record_fixed(VkExec *ex) {
@@ -4942,9 +5214,10 @@ static void bind_vertex_buffers(VkExec *ex) {
     // A stream whose range is the one its bound buffer was resolved from, with no pool or mirror change since
     // (vk_mem_gen, read before any resolve), resolves to that buffer again: most draws change one stream or none.
     uint64_t gen = vk_mem_gen();
+    int vhi = ex->vbuf_hi && ex->vbuf_hi < 16 ? (int)ex->vbuf_hi : 16;
     if (!dc->B.vb_valid) {
         uint16_t cmask = 0, pmask = 0;
-        for (int b = 0; b < 16; b++) {
+        for (int b = 0; b < vhi; b++) {
             const NVNbufferRange *r = &ex->vbuf[b];
             dc->B.vin[b] = *r;
             if (!dyn) dc->B.vstr[b] = ex->pipe.vstream[b].stride;
@@ -4960,6 +5233,12 @@ static void bind_vertex_buffers(VkExec *ex) {
                     continue;
                 }
             }
+            dc->B.vb[b] = standins.zbuf, dc->B.vo[b] = 0, dc->B.vsz[b] = ZERO_BYTES;
+            dc->B.vcls[b] = 0, dc->B.vpool[b] = NULL;
+        }
+        for (int b = vhi; b < 16; b++) {
+            dc->B.vin[b] = (NVNbufferRange){0, 0};
+            if (!dyn) dc->B.vstr[b] = ex->pipe.vstream[b].stride;
             dc->B.vb[b] = standins.zbuf, dc->B.vo[b] = 0, dc->B.vsz[b] = ZERO_BYTES;
             dc->B.vcls[b] = 0, dc->B.vpool[b] = NULL;
         }
@@ -4982,7 +5261,10 @@ static void bind_vertex_buffers(VkExec *ex) {
         return;
     }
     int same_gen = dc->B.vgen == gen;
-    uint32_t mask = same_gen ? (uint32_t)(dc->B.vb_dirty | (dyn ? 0u : dc->B.vstr_dirty)) : 0xFFFFu;
+    uint32_t mask = same_gen ? (uint32_t)(dc->B.vb_dirty | (dyn ? 0u : dc->B.vstr_dirty))
+                             : (uint32_t)((((1u << vhi) - 1u) | dc->B.vcls_mask | dc->B.vpool_mask | dc->B.vb_dirty |
+                                           (dyn ? 0u : 0xFFFFu)) &
+                                          0xFFFFu);
     if (!mask) return;
     int lo = 17, hi = -1;
     uint16_t cmask = dc->B.vcls_mask, pmask = dc->B.vpool_mask;
@@ -5198,19 +5480,45 @@ static void descriptor_state(VkExec *ex) {
     }
     if (last->slots_gen != sg) ex->fb_fs = NULL;
     last->slots_gen = sg;
+    last->sc_gen = ex->upscale_stage == VK_UPSCALE_STAGE_POST && vk_pre_tonemap_active() ? vk_sidecar_gen() : 0;
+    last->td_on = td_mode();
+}
+
+static inline uint8_t clamp32(uint8_t v) { return v < 32 ? v : 32; }
+
+static inline int eq_u64_hi(const uint64_t *ka, const uint64_t *eb, uint8_t hk, uint8_t he) {
+    uint8_t lo = hk < he ? hk : he;
+    for (uint8_t i = 0; i < lo; i++)
+        if (ka[i] != eb[i]) return 0;
+    for (uint8_t i = lo; i < hk; i++)
+        if (ka[i] != 0) return 0;
+    for (uint8_t i = lo; i < he; i++)
+        if (eb[i] != 0) return 0;
+    return 1;
 }
 
 static void memo_key(const VkExec *ex, uint32_t gen, MemoKey *k) {
     DrawCtx *const dc = DC_OF(ex);
     k->prog = ex->prog, k->serial = ex->prog->serial, k->gen = gen, k->tex_serial = ex->tex_serial, k->pipe_serial = ex->pipe_serial;
-    memcpy(k->tex[0], ex->tex[NVN_STAGE_VS], sizeof k->tex[0]), memcpy(k->tex[1], ex->tex[NVN_STAGE_FS], sizeof k->tex[1]);
-    memcpy(k->img[0], ex->img[NVN_STAGE_VS], sizeof k->img[0]), memcpy(k->img[1], ex->img[NVN_STAGE_FS], sizeof k->img[1]);
+    k->tex_hi[0] = clamp32(ex->tex_hi[NVN_STAGE_VS]);
+    k->tex_hi[1] = clamp32(ex->tex_hi[NVN_STAGE_FS]);
+    k->img_hi[0] = clamp32(ex->img_hi[NVN_STAGE_VS]);
+    k->img_hi[1] = clamp32(ex->img_hi[NVN_STAGE_FS]);
+    if (k->tex_hi[0]) memcpy(k->tex[0], ex->tex[NVN_STAGE_VS], sizeof(uint64_t) * k->tex_hi[0]);
+    if (k->tex_hi[1]) memcpy(k->tex[1], ex->tex[NVN_STAGE_FS], sizeof(uint64_t) * k->tex_hi[1]);
+    if (k->img_hi[0]) memcpy(k->img[0], ex->img[NVN_STAGE_VS], sizeof(uint64_t) * k->img_hi[0]);
+    if (k->img_hi[1]) memcpy(k->img[1], ex->img[NVN_STAGE_FS], sizeof(uint64_t) * k->img_hi[1]);
     k->geometry_input = dc->geometry_input;
     if (dc->geometry_input) {
-        memcpy(k->tex[2], ex->tex[NVN_STAGE_GS], sizeof k->tex[2]);
-        memcpy(k->img[2], ex->img[NVN_STAGE_GS], sizeof k->img[2]);
+        k->tex_hi[2] = clamp32(ex->tex_hi[NVN_STAGE_GS]);
+        k->img_hi[2] = clamp32(ex->img_hi[NVN_STAGE_GS]);
+        if (k->tex_hi[2]) memcpy(k->tex[2], ex->tex[NVN_STAGE_GS], sizeof(uint64_t) * k->tex_hi[2]);
+        if (k->img_hi[2]) memcpy(k->img[2], ex->img[NVN_STAGE_GS], sizeof(uint64_t) * k->img_hi[2]);
+    } else {
+        k->tex_hi[2] = k->img_hi[2] = 0;
     }
-    memcpy(&k->pipe, &ex->pipe, sizeof k->pipe);
+    mem_cp_fast(k->vattr, ex->pipe.vattr, sizeof k->vattr);
+    mem_cp_fast(k->color_fmt, ex->pipe.color_fmt, sizeof k->color_fmt);
 }
 
 static int memo_match(VkExec *ex, uint32_t gen, MemoKey *k) {
@@ -5221,15 +5529,21 @@ static int memo_match(VkExec *ex, uint32_t gen, MemoKey *k) {
     if (k->prog != ex->prog || k->serial != ex->prog->serial || k->gen != gen || k->geometry_input != dc->geometry_input)
         return 0;
     if (!(fast && k->pipe_serial == ex->pipe_serial)) {
-        if (memcmp(&k->pipe, &ex->pipe, sizeof k->pipe)) return 0;
+        if (!mem_eq_fast(k->vattr, ex->pipe.vattr, sizeof k->vattr) ||
+            !mem_eq_fast(k->color_fmt, ex->pipe.color_fmt, sizeof k->color_fmt))
+            return 0;
         k->pipe_serial = ex->pipe_serial;
     }
     if (fast && k->tex_serial == ex->tex_serial) return 1;
-    if (dc->geometry_input && (memcmp(k->tex[2], ex->tex[NVN_STAGE_GS], sizeof k->tex[2]) ||
-                           memcmp(k->img[2], ex->img[NVN_STAGE_GS], sizeof k->img[2]))) return 0;
+    if (dc->geometry_input &&
+        (!eq_u64_hi(k->tex[2], ex->tex[NVN_STAGE_GS], k->tex_hi[2], clamp32(ex->tex_hi[NVN_STAGE_GS])) ||
+         !eq_u64_hi(k->img[2], ex->img[NVN_STAGE_GS], k->img_hi[2], clamp32(ex->img_hi[NVN_STAGE_GS]))))
+        return 0;
     if (k->tex_serial == ex->tex_serial) return 1;
-    if (memcmp(k->tex[0], ex->tex[NVN_STAGE_VS], sizeof k->tex[0]) || memcmp(k->tex[1], ex->tex[NVN_STAGE_FS], sizeof k->tex[1]) ||
-        memcmp(k->img[0], ex->img[NVN_STAGE_VS], sizeof k->img[0]) || memcmp(k->img[1], ex->img[NVN_STAGE_FS], sizeof k->img[1]))
+    if (!eq_u64_hi(k->tex[0], ex->tex[NVN_STAGE_VS], k->tex_hi[0], clamp32(ex->tex_hi[NVN_STAGE_VS])) ||
+        !eq_u64_hi(k->tex[1], ex->tex[NVN_STAGE_FS], k->tex_hi[1], clamp32(ex->tex_hi[NVN_STAGE_FS])) ||
+        !eq_u64_hi(k->img[0], ex->img[NVN_STAGE_VS], k->img_hi[0], clamp32(ex->img_hi[NVN_STAGE_VS])) ||
+        !eq_u64_hi(k->img[1], ex->img[NVN_STAGE_FS], k->img_hi[1], clamp32(ex->img_hi[NVN_STAGE_FS])))
         return 0;
     k->tex_serial = ex->tex_serial;
     return 1;
@@ -5394,20 +5708,87 @@ static void merge_count(int k, int64_t n) {
            c[MC_SNAP] / fr);
 }
 
-static uint32_t pm_set_of(const VkPipeState *s) {
-    return (uint32_t)((((uintptr_t)s->vs >> 4) * 0x9e3779b1u ^ ((uintptr_t)s->fs >> 4)) * 0x85ebca6bu >> 27) &
+static inline uint8_t pm_topo_class(uint8_t prim) {
+    switch (prim) {
+    case NVN_DRAW_PRIMITIVE_POINTS: return 0;
+    case NVN_DRAW_PRIMITIVE_LINES:
+    case NVN_DRAW_PRIMITIVE_LINE_LOOP:
+    case NVN_DRAW_PRIMITIVE_LINE_STRIP:
+    case NVN_DRAW_PRIMITIVE_LINES_ADJACENCY:
+    case NVN_DRAW_PRIMITIVE_LINE_STRIP_ADJACENCY: return 1;
+    case NVN_DRAW_PRIMITIVE_PATCHES: return 3;
+    default: return 2;
+    }
+}
+
+static inline void pm_key_fill(const VkPipeState *p, const GfxShader *vs, const GfxShader *fs, const GfxShader *gs,
+                               uint8_t prim, uint8_t fb_bits, uint8_t dmw, PmKey *pk) {
+    pk->vs = vs, pk->fs = fs, pk->gs = gs;
+    mem_cp_fast(pk->color_fmt, p->color_fmt, sizeof pk->color_fmt);
+    pk->depth_fmt = p->depth_fmt;
+    pk->samples = p->samples > 1 ? p->samples : 1;
+    pk->prim_key = gs ? prim : pm_topo_class(prim);
+    pk->depth_minus_w = dmw;
+    pk->feedback = fs ? fb_bits : 0;
+    if (fs && p->color.alpha_func >= NVN_ALPHA_FUNC_NEVER && p->color.alpha_func < NVN_ALPHA_FUNC_ALWAYS) {
+        pk->alpha_func = (uint8_t)p->color.alpha_func;
+        memcpy(&pk->alpha_ref_bits, &p->alpha_ref, 4);
+    } else {
+        pk->alpha_func = 0;
+        pk->alpha_ref_bits = 0;
+    }
+    pk->logic_op = p->color.logic_op != NVN_LOGIC_OP_COPY ? (uint8_t)p->color.logic_op : 0;
+    uint8_t dsb = 0;
+    if (fs && (p->color.blend_en & 0xffu)) {
+        for (uint32_t m = p->color.blend_en & 0xffu; m; m &= m - 1) {
+            const blend_st *b = &p->blend[__builtin_ctz(m)];
+            if ((b->src_rgb >= NVN_BLEND_FUNC_SRC1_COLOR && b->src_rgb <= NVN_BLEND_FUNC_ONE_MINUS_SRC1_ALPHA) ||
+                (b->dst_rgb >= NVN_BLEND_FUNC_SRC1_COLOR && b->dst_rgb <= NVN_BLEND_FUNC_ONE_MINUS_SRC1_ALPHA) ||
+                (b->src_a   >= NVN_BLEND_FUNC_SRC1_COLOR && b->src_a   <= NVN_BLEND_FUNC_ONE_MINUS_SRC1_ALPHA) ||
+                (b->dst_a   >= NVN_BLEND_FUNC_SRC1_COLOR && b->dst_a   <= NVN_BLEND_FUNC_ONE_MINUS_SRC1_ALPHA)) {
+                dsb = 1;
+                break;
+            }
+        }
+    }
+    pk->dsb = dsb;
+    pk->pad = 0;
+}
+
+static uint32_t pm_set_of_shaders(const GfxShader *vs, const GfxShader *fs) {
+    return (uint32_t)((((uintptr_t)vs >> 4) * 0x9e3779b1u ^ ((uintptr_t)fs >> 4)) * 0x85ebca6bu >> 26) &
            (PM_SETS - 1);
+}
+
+static uint32_t pm_set_of(const VkPipeState *s) {
+    return pm_set_of_shaders(s->vs, s->fs);
+}
+
+static const VkPipeInfo *pm_pway_find(const DrawCtx *dc, uint32_t set, const PmKey *pk) {
+    for (int w = 0; w < PM_WAYS; w++) {
+        const VkPipeInfo *wi = dc->PM.pway[set][w].info;
+        if (wi && dc->PM.pway[set][w].pk.vs == pk->vs && dc->PM.pway[set][w].pk.fs == pk->fs &&
+            mem_eq_fast(&dc->PM.pway[set][w].pk, pk, sizeof *pk))
+            return wi;
+    }
+    return NULL;
+}
+
+static void pm_pway_put(DrawCtx *dc, uint32_t set, const PmKey *pk, const VkPipeInfo *info) {
+    int w = dc->PM.next[set]++ & (PM_WAYS - 1);
+    dc->PM.pway[set][w].pk = *pk, dc->PM.pway[set][w].info = info;
 }
 
 static const VkPipeInfo *pm_way_find(const DrawCtx *dc, uint32_t set, const VkPipeState *s) {
     for (int w = 0; w < PM_WAYS; w++)
-        if (dc->PM.way[set][w].info && !memcmp(&dc->PM.way[set][w].s, s, sizeof *s))
+        if (dc->PM.way[set][w].info && dc->PM.way[set][w].s.vs == s->vs && dc->PM.way[set][w].s.fs == s->fs &&
+            !memcmp(&dc->PM.way[set][w].s, s, sizeof *s))
             return dc->PM.way[set][w].info;
     return NULL;
 }
 
 static void pm_way_put(DrawCtx *dc, uint32_t set, const VkPipeState *s, const VkPipeInfo *info) {
-    int w = dc->PM.next[set]++ % PM_WAYS;
+    int w = dc->PM.next[set]++ & (PM_WAYS - 1);
     dc->PM.way[set][w].s = *s, dc->PM.way[set][w].info = info;
 }
 
@@ -5502,6 +5883,35 @@ fall:
 }
 
 static inline int dof_is_replaying(void);
+
+// Slow path of prepare_draw_impl when the per-context pipeline memo misses: queries vk_pipeline_graphics_async,
+// updates the per-frame fullscreen wait budget, handles helper bailout (returns *pending_out = -1), and performs
+// the blocking one-shot retry when the draw targets an uncached render target.
+static VkPipeline prepare_draw_pipe_miss(VkExec *ex, DrawCtx *dc, const VkPipeState *s, const VkPipeInfo **info_out,
+                                         int *pending_out, int oneshot, int skip, uint32_t wait_ms, uint64_t t0,
+                                         uint64_t *w0_out, const char **why_out) {
+    uint64_t w0 = t0 ? t0 : wait_ms ? kern_now_ns() : 0;   // the clock is read only for draws that may wait
+    VkPipeline p = vk_pipeline_graphics_async(s, info_out, pending_out, wait_ms);
+    if (t0) {
+        uint64_t spent = kern_now_ns() - t0;
+        dc->wait_left_ns = spent < dc->wait_left_ns ? dc->wait_left_ns - spent : 0;
+    }
+    const char *why = oneshot > 0 ? "one-shot, shader" : wait_ms ? "full-screen" : NULL;
+    if (*pending_out && IS_HELPER(dc) && vk_spec_fail(VK_SPEC_PENDING)) {
+        *pending_out = -1;
+        return VK_NULL_HANDLE;
+    }
+    if (*pending_out && oneshot < 0 && !vk_exec_targets_recent(ex, skip >= 1)) {
+        perf_count(PERF_CNT_ONESHOT_WAIT);
+        why = "one-shot";
+        if (!w0) w0 = kern_now_ns();
+        if (!OFF_MAIN(dc)) vk_exec_lookahead(ex);   // the draws after it queue their pipelines meanwhile
+        p = vk_pipeline_graphics_async(s, info_out, pending_out, ONESHOT_WAIT_MS);
+    }
+    *w0_out = w0;
+    *why_out = why;
+    return p;
+}
 
 static int prepare_draw_impl(VkExec *ex, int prim, int32_t count, int restart) {
     DrawCtx *const dc = DC_OF(ex);
@@ -5628,57 +6038,87 @@ static int prepare_draw_impl(VkExec *ex, int prim, int32_t count, int restart) {
     const char *why = NULL;
     uint64_t w0 = 0;
     int pmemo = pipe_memo_on(dc);
+    int fast_draw = draw_fast_on();
+    if (!dc->PM.all_dyn) dc->PM.all_dyn = vk_pipeline_all_dynamic() ? 1 : -1;
+    int use_pk = pmemo && fast_draw && dc->PM.all_dyn > 0;
     VkPipeState s;
     const VkPipeState *sp = NULL;
-    int pm_same_as_prev = pmemo && draw_fast_on() && dc->PM.valid && dc->PM.pipe_serial == ex->pipe_serial &&
+    int s_ready = 0;
+    int pm_same_as_prev = 0, pm_hit = 0;
+    PmKey pk;
+    if (use_pk) {
+        pm_key_fill(&ex->pipe, vs, fs, gs, (uint8_t)prim, fb_bits, dmw, &pk);
+        if (dc->PM.pk_valid && mem_eq_fast(&dc->PM.pk, &pk, sizeof pk)) {
+            pm_hit = 1;
+            info = dc->PM.info;
+        } else {
+            uint32_t pm_set = pm_set_of_shaders(vs, fs);
+            const VkPipeInfo *wi = pm_pway_find(dc, pm_set, &pk);
+            if (wi) {
+                pm_hit = 1;
+                dc->PM.pk = pk, dc->PM.pk_valid = 1, dc->PM.info = wi;
+                info = wi;
+            }
+        }
+        if (pm_hit) {
+            pending = 0;
+            p = __atomic_load_n(&info->pipeline, __ATOMIC_ACQUIRE);
+        } else {
+            s = ex->pipe;
+            s.vs = vs, s.fs = fs, s.gs = gs;
+            s.feedback = fb_bits;
+            s.prim = (uint8_t)prim;
+            s.depth_minus_w = dmw;
+            s.y_flip = 1;
+            s.prim_restart = pr;
+            sp = &s, s_ready = 1;
+            uint32_t pm_set = pm_set_of_shaders(vs, fs);
+            p = prepare_draw_pipe_miss(ex, dc, &s, &info, &pending, oneshot, skip, wait_ms, t0, &w0, &why);
+            if (pending < 0) return 0;
+            dc->PM.pk_valid = !pending && p && info;
+            if (dc->PM.pk_valid) {
+                dc->PM.pk = pk, dc->PM.info = info;
+                pm_pway_put(dc, pm_set, &pk, info);
+            }
+        }
+    } else {
+        pm_same_as_prev = pmemo && fast_draw && dc->PM.valid && dc->PM.pipe_serial == ex->pipe_serial &&
                           dc->PM.s.vs == vs && dc->PM.s.fs == fs && dc->PM.s.gs == gs && dc->PM.s.prim == (uint8_t)prim &&
                           dc->PM.s.feedback == fb_bits && dc->PM.s.depth_minus_w == dmw && dc->PM.s.prim_restart == pr;
-    int pm_hit = pm_same_as_prev;
-    if (pm_hit) {
-        sp = &dc->PM.s;
-    } else {
-        s = ex->pipe;
-        s.vs = vs, s.fs = fs, s.gs = gs;
-        s.feedback = fb_bits;
-        s.prim = (uint8_t)prim;
-        s.depth_minus_w = dmw;
-        s.y_flip = 1;
-        s.prim_restart = pr;
-        sp = &s;
-        pm_same_as_prev = pmemo && dc->PM.valid && !memcmp(&dc->PM.s, &s, sizeof s);
-        if (pm_same_as_prev) dc->PM.pipe_serial = ex->pipe_serial;
         pm_hit = pm_same_as_prev;
-        if (pmemo && !pm_hit) {
+        if (pm_hit) {
+            sp = &dc->PM.s;
+        } else {
+            s = ex->pipe;
+            s.vs = vs, s.fs = fs, s.gs = gs;
+            s.feedback = fb_bits;
+            s.prim = (uint8_t)prim;
+            s.depth_minus_w = dmw;
+            s.y_flip = 1;
+            s.prim_restart = pr;
+            sp = &s, s_ready = 1;
+            pm_same_as_prev = pmemo && dc->PM.valid && !memcmp(&dc->PM.s, &s, sizeof s);
+            if (pm_same_as_prev) dc->PM.pipe_serial = ex->pipe_serial;
+            pm_hit = pm_same_as_prev;
+            if (pmemo && !pm_hit) {
+                uint32_t pm_set = pm_set_of(&s);
+                const VkPipeInfo *wi = pm_way_find(dc, pm_set, &s);
+                if (wi) pm_hit = 1, dc->PM.valid = 1, dc->PM.pipe_serial = ex->pipe_serial, dc->PM.s = s, dc->PM.info = wi, dc->B.st_is_pm = 0;
+            }
+        }
+        if (pm_hit) {
+            info = dc->PM.info, pending = 0;
+            p = __atomic_load_n(&info->pipeline, __ATOMIC_ACQUIRE);
+        } else {
             uint32_t pm_set = pm_set_of(&s);
-            const VkPipeInfo *wi = pm_way_find(dc, pm_set, &s);
-            if (wi) pm_hit = 1, dc->PM.valid = 1, dc->PM.pipe_serial = ex->pipe_serial, dc->PM.s = s, dc->PM.info = wi, dc->B.st_is_pm = 0;
-        }
-    }
-    if (pm_hit) {
-        info = dc->PM.info, pending = 0;
-        p = __atomic_load_n(&info->pipeline, __ATOMIC_ACQUIRE);
-    } else {
-        uint32_t pm_set = pm_set_of(&s);
-        w0 = t0 ? t0 : wait_ms ? kern_now_ns() : 0;   // the clock is read only for draws that may wait
-        p = vk_pipeline_graphics_async(&s, &info, &pending, wait_ms);
-        if (t0) {
-            uint64_t spent = kern_now_ns() - t0;
-            dc->wait_left_ns = spent < dc->wait_left_ns ? dc->wait_left_ns - spent : 0;
-        }
-        why = oneshot > 0 ? "one-shot, shader" : wait_ms ? "full-screen" : NULL;
-        if (pending && IS_HELPER(dc) && vk_spec_fail(VK_SPEC_PENDING)) return 0;
-        if (pending && oneshot < 0 && !vk_exec_targets_recent(ex, skip >= 1)) {
-            perf_count(PERF_CNT_ONESHOT_WAIT);
-            why = "one-shot";
-            if (!w0) w0 = kern_now_ns();
-            if (!OFF_MAIN(dc)) vk_exec_lookahead(ex);   // the draws after it queue their pipelines meanwhile
-            p = vk_pipeline_graphics_async(&s, &info, &pending, ONESHOT_WAIT_MS);
-        }
-        dc->PM.valid = !pending && p && info;
-        dc->B.st_is_pm = 0;
-        if (dc->PM.valid) {
-            dc->PM.pipe_serial = ex->pipe_serial, dc->PM.s = s, dc->PM.info = info;
-            pm_way_put(dc, pm_set, &s, info);
+            p = prepare_draw_pipe_miss(ex, dc, &s, &info, &pending, oneshot, skip, wait_ms, t0, &w0, &why);
+            if (pending < 0) return 0;
+            dc->PM.valid = !pending && p && info;
+            dc->B.st_is_pm = 0;
+            if (dc->PM.valid) {
+                dc->PM.pipe_serial = ex->pipe_serial, dc->PM.s = s, dc->PM.info = info;
+                pm_way_put(dc, pm_set, &s, info);
+            }
         }
     }
     uint64_t waited = w0 ? kern_now_ns() - w0 : 0;
@@ -5697,16 +6137,35 @@ static int prepare_draw_impl(VkExec *ex, int prim, int32_t count, int restart) {
     // DKB_OBJMV: the vertex stage's uniform slots and inputs
     if (__builtin_expect(vk_objmv_on, 0)) vk_objmv_note_info(ex->prog, info, vs);
     if (dc->MR.want) {
-        if (sp != &s) s = *sp, sp = &s;
+        if (!s_ready) {
+            s = ex->pipe;
+            s.vs = vs, s.fs = fs, s.gs = gs;
+            s.feedback = fb_bits, s.prim = (uint8_t)prim, s.depth_minus_w = dmw, s.y_flip = 1, s.prim_restart = pr;
+            s_ready = 1;
+        }
+        sp = &s;
         merge_pick(ex, &s, &p, &info);   // a run of draws that may go as instances (vk_exec_draw_merge)
     }
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
-    if (!(pm_same_as_prev && dc->B.st_valid && dc->B.st_is_pm && !dc->MR.want)) {
-        if (!dc->B.st_valid || memcmp(&dc->B.st, sp, sizeof *sp)) {
+    int st_fast_hit = fast_draw && dc->B.st_valid && dc->B.st_serial_ok && dc->B.st_pipe_serial == ex->pipe_serial &&
+                      dc->B.st.vs == vs && dc->B.st.fs == fs && dc->B.st.gs == gs && dc->B.st.prim == (uint8_t)prim &&
+                      dc->B.st.feedback == fb_bits && dc->B.st.depth_minus_w == dmw && dc->B.st.prim_restart == pr &&
+                      !dc->MR.want;
+    if (st_fast_hit) {
+        sp = &dc->B.st;
+    } else if (!(pm_same_as_prev && dc->B.st_valid && dc->B.st_is_pm && !dc->MR.want)) {
+        if (!sp) {
+            s = ex->pipe;
+            s.vs = vs, s.fs = fs, s.gs = gs;
+            s.feedback = fb_bits, s.prim = (uint8_t)prim, s.depth_minus_w = dmw, s.y_flip = 1, s.prim_restart = pr;
+            sp = &s, s_ready = 1;
+        }
+        if (!dc->B.st_valid || !(fast_draw ? mem_eq_fast(&dc->B.st, sp, sizeof *sp) : !memcmp(&dc->B.st, sp, sizeof *sp))) {
             vk_pipeline_set_dynamic_from(ex->cb, sp, dc->B.st_valid ? &dc->B.st : NULL);   // only what differs from B.st
             ex->recorded++;
             dc->B.st = *sp, dc->B.st_valid = 1;
         }
+        dc->B.st_pipe_serial = ex->pipe_serial, dc->B.st_serial_ok = !dc->MR.want;
         dc->B.st_is_pm = dc->PM.valid && !dc->MR.want;
     }
     // Before the jitter in record_fixed. A slice's draws were noted when the pass was collected (vk_exec.c par_take).
@@ -6005,6 +6464,7 @@ static void dof_snap_load(VkExec *ex, const DofExecSnap *s) {
     ex->fs_tex_serial++;
     ex->pipe_serial++;
     DC_OF(ex)->bind_gen++;
+    DC_OF(ex)->cs_tex_serial++;
 }
 
 static int dof_post_capture(VkExec *ex, uint32_t op, const void *payload) {
@@ -6232,7 +6692,7 @@ static void gs_flush(VkExec *ex) {
         vk_exec_note_dispatch(ex);
         any |= P[i].dp != VK_NULL_HANDLE;
     }
-    dc->PM.valid = 0, dc->B.st_is_pm = 0, dc->B.st_valid = 0;
+    dc->PM.valid = 0, dc->PM.pk_valid = 0, dc->B.st_is_pm = 0, dc->B.st_valid = 0, dc->B.st_serial_ok = 0;
     if (any) vk_exec_pass_begin(ex);
     int vb = 0;
     for (int i = 0; i < np; i++) {
@@ -6242,7 +6702,7 @@ static void gs_flush(VkExec *ex) {
             bind_pipeline(ex, VK_PIPELINE_BIND_POINT_GRAPHICS, P[i].dp);
             vk_pipeline_set_dynamic_from(ex->cb, &P[i].ds, dc->B.st_valid ? &dc->B.st : NULL);
             ex->recorded++;
-            dc->B.st = P[i].ds, dc->B.st_valid = 1;
+            dc->B.st = P[i].ds, dc->B.st_valid = 1, dc->B.st_serial_ok = 0;
             dc->gsfb.host = P[i].host;
             dc->B.res_valid = 0;
             bind_resources(ex, P[i].dinfo);
@@ -6253,7 +6713,7 @@ static void gs_flush(VkExec *ex) {
         }
         gs_depth_count(1, drawn, P[i].n);
     }
-    dc->B.st_valid = 0, dc->B.res_valid = 0, dc->gsfb.host = host;
+    dc->B.st_valid = 0, dc->B.st_serial_ok = 0, dc->B.res_valid = 0, dc->gsfb.host = host;
     static int told;
     if (!told++) rt_log("geometry fallback: a run of %d draws shares one end of the pass (DKB_GS_BATCH)", np);
 }
@@ -6374,12 +6834,12 @@ static void gs_fallback(VkExec *ex, const p_draw_idx *d, int restart) {
     GsFixed fx;
     if (batch) gs_fixed(ex, &fx);
     if (dc->gsfb.npend && (!batch || dc->gsfb.npend >= GS_PEND_MAX || memcmp(&fx, dc->gsfb.fixed, sizeof fx))) gs_flush(ex);
-    dc->PM.valid = 0, dc->B.st_is_pm = 0;   // the bound pipeline and state are no longer the memo's
+    dc->PM.valid = 0, dc->PM.pk_valid = 0, dc->B.st_is_pm = 0, dc->B.st_serial_ok = 0;   // the bound pipeline and state are no longer the memo's
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     if (!dc->B.st_valid || memcmp(&dc->B.st, &s, sizeof s)) {
         vk_pipeline_set_dynamic_from(ex->cb, &s, dc->B.st_valid ? &dc->B.st : NULL);
         ex->recorded++;
-        dc->B.st = s, dc->B.st_valid = 1;
+        dc->B.st = s, dc->B.st_valid = 1, dc->B.st_serial_ok = 0;
     }
     record_fixed(ex);
     dc->B.res_valid = 0;   // the descriptor-build skip does not see the host buffer
@@ -6414,7 +6874,7 @@ static void gs_fallback(VkExec *ex, const p_draw_idx *d, int restart) {
     vkCmdDispatch(ex->cb, (n + GSFB_LOCAL_SIZE - 1) / GSFB_LOCAL_SIZE, 1, 1);
     ex->recorded++;
     vk_exec_note_dispatch(ex);
-    dc->B.st_valid = 0;   // the next draw sets its whole state again
+    dc->B.st_valid = 0, dc->B.st_serial_ok = 0;   // the next draw sets its whole state again
     // Pass C: the emitted triangles into the draw's depth target. Opening the pass puts a full barrier after the
     // dispatch, so the vertex stage reads the positions it stored.
     int depth_drawn = 0;
@@ -6424,14 +6884,14 @@ static void gs_fallback(VkExec *ex, const p_draw_idx *d, int restart) {
             bind_pipeline(ex, VK_PIPELINE_BIND_POINT_GRAPHICS, dp);
             vk_pipeline_set_dynamic_from(ex->cb, &ds, NULL);
             ex->recorded++;
-            dc->B.st = ds, dc->B.st_valid = 1;
+            dc->B.st = ds, dc->B.st_valid = 1, dc->B.st_serial_ok = 0;
             record_fixed(ex);
             dc->B.res_valid = 0;
             bind_resources(ex, dinfo);
             bind_vertex_buffers(ex);
             vkCmdDraw(ex->cb, 3 * n, 1, 0, 0);
             ex->recorded++;
-            dc->B.st_valid = 0;
+            dc->B.st_valid = 0, dc->B.st_serial_ok = 0;
             depth_drawn = 1;
         }
     }
@@ -6688,8 +7148,7 @@ static int blit_ok(VkFormat f, int dst) {
 
 // Records the blit in place of the dispatch; 0 when this is not the upscaler or the blit cannot be done (the shader
 // then runs). The caller has already put a full barrier before it (vk_exec_barrier in op_dispatch) and puts one after.
-static int game_upscaler(VkExec *ex, const GfxShader *cs, const VkPipeInfo *info, const p_dispatch *d);
-static int mvk_upscale_blit(VkExec *ex, const GfxShader *cs, const VkPipeInfo *info, const p_dispatch *d) {
+static int mvk_upscale_blit(VkExec *ex, const GfxShader *cs, int is_upscaler) {
     static int on = -1;
     // On by default on MoltenVK only; DKB_MVK_UPSCALE_BLIT=1 turns it on elsewhere too (from evolis-game's low-spec
     // fork: a weak GPU runs the blit in place of the game's upscaler, trading its reconstruction for frame time).
@@ -6699,7 +7158,7 @@ static int mvk_upscale_blit(VkExec *ex, const GfxShader *cs, const VkPipeInfo *i
     // of the replaying thread on an M4.
     // By hash or origin, else by shape (game_upscaler): the 3.2.0 dynamic-resolution variant (0xa96b1914a8f91890 at
     // 1397x786) has an origin the list lacks, and while it ran as a shader the mine of the first level came out black.
-    if (!on || (!mvk_upscale_match(ex, cs) && !game_upscaler(ex, cs, info, d))) return 0;
+    if (!on || (!mvk_upscale_match(ex, cs) && !is_upscaler)) return 0;
     uint64_t hs = ex->tex[NVN_STAGE_CS][0], hd = ex->img[NVN_STAGE_CS][1];
     view_t vs, vd;
     int hvs = 0, hvd = 0;
@@ -6758,21 +7217,32 @@ static TakenCs taken_cs[4];
 static int ntaken_cs, nlogged_taken;
 
 static int game_upscaler(VkExec *ex, const GfxShader *cs, const VkPipeInfo *info, const p_dispatch *d) {
-    int ntex = 0, nimg = 0, fit = 1;
-    for (uint32_t i = 0; info && i < info->n_bindings; i++) {
-        const VkPipeBinding *bd = &info->bindings[i];
-        if (!bd->res) continue;
-        if (bd->kind == GFX_RES_TEX) ntex++, fit &= bd->res->slot == 0;
-        if (bd->kind == GFX_RES_IMG) nimg++, fit &= bd->res->slot == 1 && (bd->res->flags & 4);   // 4: written
-    }
+    int shape_ok = 0;
 #if !HELPER_COPY
+    CsUpCache *ce = NULL;
     if (!OFF_MAIN(DC_OF(ex)) && ex->prog && ex->prog->serial && info) {
         uint64_t s = ex->prog->serial;
-        cs_up_cache[(s * 0x9E3779B97F4A7C15ull >> 55) & (CS_UP_CACHE_N - 1u)] =
-            (CsUpCache){s, (uint8_t)((!fit || ntex != 1 || nimg != 1) ? 2 : 1)};
+        ce = &cs_up_cache[(s * 0x9E3779B97F4A7C15ull >> 55) & (CS_UP_CACHE_N - 1u)];
+        if (ce->serial == s) {
+            if (ce->verdict == 2) return 0;
+            if (ce->verdict == 1) shape_ok = 1;
+        }
     }
 #endif
-    if (info && (!fit || ntex != 1 || nimg != 1)) return 0;
+    if (!shape_ok && info) {
+        int ntex = 0, nimg = 0, fit = 1;
+        for (uint32_t i = 0; i < info->n_bindings; i++) {
+            const VkPipeBinding *bd = &info->bindings[i];
+            if (!bd->res) continue;
+            if (bd->kind == GFX_RES_TEX) ntex++, fit &= bd->res->slot == 0;
+            if (bd->kind == GFX_RES_IMG) nimg++, fit &= bd->res->slot == 1 && (bd->res->flags & 4);   // 4: written
+        }
+        shape_ok = fit && ntex == 1 && nimg == 1;
+#if !HELPER_COPY
+        if (ce) *ce = (CsUpCache){ex->prog->serial, (uint8_t)(shape_ok ? 1 : 2)};
+#endif
+        if (!shape_ok) return 0;
+    }
     // By its images first: a shader taken by them needs no hash (the hash list below only adds shaders).
     if (info && d && (int64_t)d->x * d->y >= 16 && d->z == 1) {
         uint64_t hs = ex->tex[NVN_STAGE_CS][0], hd = ex->img[NVN_STAGE_CS][1];
@@ -6903,9 +7373,9 @@ static int gtao_on_input(VkExec *ex) {
     return vk_gtao_record(ex->cb, s);
 }
 
-static int dlss_upscale(VkExec *ex, const GfxShader *cs, const VkPipeInfo *info, const p_dispatch *d) {
+static int dlss_upscale(VkExec *ex, const GfxShader *cs, int is_upscaler) {
     if (!vk_temporal_wanted()) return 0;
-    if (!game_upscaler(ex, cs, info, d)) {
+    if (!is_upscaler) {
         seen_note(ex, cs);
         return 0;
     }
@@ -6973,8 +7443,8 @@ static int dlss_upscale(VkExec *ex, const GfxShader *cs, const VkPipeInfo *info,
 // scene came out zoomed toward its top left corner (issue #375). The 3D is already at the output size, so the dispatch
 // becomes a copy of its input into its output, the picture the game shows when it skips the step. 1 when it recorded
 // the copy.
-static int native_aa_copy(VkExec *ex, const GfxShader *cs, const VkPipeInfo *info, const p_dispatch *d) {
-    if (!dkb_native_aa_issued_by(d->caller) || !game_upscaler(ex, cs, info, d)) return 0;
+static int native_aa_copy(VkExec *ex, const p_dispatch *d, int is_upscaler) {
+    if (!is_upscaler || !dkb_native_aa_issued_by(d->caller)) return 0;
     uint64_t hs = ex->tex[NVN_STAGE_CS][0], hd = ex->img[NVN_STAGE_CS][1];
     view_t vs, vd;
     int hvs = 0, hvd = 0;
@@ -6994,14 +7464,65 @@ static int native_aa_copy(VkExec *ex, const GfxShader *cs, const VkPipeInfo *inf
 
 // Tells the HUD (resolution.c res_note_upscaler) the sizes of every dispatch of the game's upscaler, whatever replaces
 // it (blit, DLSS) or none: same slots as dlss_upscale, the input texture 0 and the output image 1.
-static void note_upscaler(VkExec *ex, const GfxShader *cs, const VkPipeInfo *info, const p_dispatch *d) {
-    if (!game_upscaler(ex, cs, info, d)) return;
+static void note_upscaler(VkExec *ex, int is_upscaler) {
+    if (!is_upscaler) return;
     uint64_t hs = ex->tex[NVN_STAGE_CS][0], hd = ex->img[NVN_STAGE_CS][1];
     view_t vs, vd;
     int hvs = 0, hvd = 0;
     const VkTexImage *s = hs ? vk_texture_by_id(&ex->tex_pool, NVN_HANDLE_TEX(hs), &vs, &hvs) : NULL;
     const VkTexImage *t = hd ? vk_texture_by_id(&ex->tex_pool, NVN_HANDLE_TEX(hd), &vd, &hvd) : NULL;
     if (s && t) res_note_upscaler(s->width, s->height, t->width, t->height);
+}
+
+static const GfxShader *compute_shader_get(VkExec *ex) {
+    DrawCtx *const dc = DC_OF(ex);
+    uint64_t serial = ex->prog->serial;
+    int memo = shader_memo_on(dc) == 1 && serial != 0;
+    uint32_t gen = 0;
+    typeof(dc->CSM[0]) *e = NULL;
+    if (memo) {
+        descriptor_state(ex);
+        gen = dc->desc_last.slots_gen;
+        e = &dc->CSM[(serial * 0x9E3779B97F4A7C15ull >> 60) & (CSM_N - 1)];
+        if (e->cs && e->serial == serial && e->desc == dc->descriptor_serial && e->gen == gen) {
+            if (!e->mask || e->cs_tser == dc->cs_tex_serial) return e->cs;
+            int same = 1;
+            for (uint32_t m = e->mask; m; m &= m - 1) {
+                int s = __builtin_ctz(m);
+                if (e->tex[s] != ex->tex[NVN_STAGE_CS][s] || e->img[s] != ex->img[NVN_STAGE_CS][s]) {
+                    same = 0;
+                    break;
+                }
+            }
+            if (same) {
+                e->cs_tser = dc->cs_tex_serial;
+                return e->cs;
+            }
+        }
+    }
+    int present;
+    const GfxShader *cs = shader_for(ex, NVN_STAGE_CS, &present, NULL, 0);
+    if (memo && cs) {
+        uint32_t mask = slot_mask_of(dc, serial, NVN_STAGE_CS);
+        e->serial = serial, e->desc = dc->descriptor_serial, e->gen = gen, e->cs_tser = dc->cs_tex_serial;
+        e->mask = mask, e->cs = cs;
+        for (uint32_t m = mask; m; m &= m - 1) {
+            int s = __builtin_ctz(m);
+            e->tex[s] = ex->tex[NVN_STAGE_CS][s], e->img[s] = ex->img[NVN_STAGE_CS][s];
+        }
+    }
+    return cs;
+}
+
+static VkPipeline compute_pipe_get(DrawCtx *dc, const GfxShader *cs, const VkPipeInfo **info) {
+    uint32_t slot = (uint32_t)(((uintptr_t)cs >> 4) * 0x9e3779b1u) & (CPM_N - 1);
+    if (dc->CPM[slot].cs == cs) {
+        *info = dc->CPM[slot].info;
+        return dc->CPM[slot].pipe;
+    }
+    VkPipeline p = vk_pipeline_compute(cs, info);
+    if (p && *info) dc->CPM[slot] = (typeof(dc->CPM[0])){cs, *info, p};
+    return p;
 }
 
 static void op_dispatch(VkExec *ex, const p_dispatch *d) {
@@ -7014,15 +7535,15 @@ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
     if (skip_cs_listed(ex)) return;
     cb_res(ex);
     dummies_init();
-    int present;
-    const GfxShader *cs = shader_for(ex, NVN_STAGE_CS, &present, NULL, 0);   // synchronous: a skipped dispatch changes results
+    const GfxShader *cs = compute_shader_get(ex);   // synchronous: a skipped dispatch changes results
     if (!cs) return;
     const VkPipeInfo *info = NULL;
-    VkPipeline p = vk_pipeline_compute(cs, &info);
+    VkPipeline p = compute_pipe_get(dc, cs, &info);
     if (!p || !info) return warn_once(W_PIPELINE, "a compute pipeline could not be created: dispatches with it are skipped");
+    int is_upscaler = game_upscaler(ex, cs, info, d);
     // DKB_FENCE_EARLY (vk_exec.c): the game's upscaler, about to be replaced by a temporal upscaler, ends the first half of
     // a split submission. Nothing of it is recorded here: the walk stops before this op and the second half replays it.
-    if (!OFF_MAIN(dc) && vk_exec_fe_wanted() && vk_temporal_wanted() && game_upscaler(ex, cs, info, d) && vk_exec_fe_request())
+    if (!OFF_MAIN(dc) && is_upscaler && vk_exec_fe_wanted() && vk_temporal_wanted() && vk_exec_fe_request())
         return;
     // Ends the pass; earlier writes are visible to the shader. With DKB_CS_BARRIER=game a dispatch the game left
     // unordered gets none: its bindings below record only state (pipeline, descriptors, push constants); the mirror
@@ -7035,8 +7556,7 @@ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
     if (!OFF_MAIN(dc)) vk_temporal_idle_tick(ex->fence), seen_log();   // once a frame: an upscaler not chosen lets go (vk_dlss.c)
     // DKB_AO (vk_gtao.c): the occlusion goes into the game's upscaler input before anything reads it. Its passes leave
     // their own pipeline and descriptors bound, so the dispatch binds its own again below.
-    if (!OFF_MAIN(dc) && vk_gtao_wanted() && !vk_pre_tonemap_active() && game_upscaler(ex, cs, info, d) &&
-        gtao_on_input(ex))
+    if (!OFF_MAIN(dc) && is_upscaler && vk_gtao_wanted() && !vk_pre_tonemap_active() && gtao_on_input(ex))
         vk_exec_draw_new_cb(ex), ex->dirty = VK_EXEC_DIRTY_ALL;
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     dc->c0_dim[0] = (uint32_t)d->x, dc->c0_dim[1] = (uint32_t)d->y, dc->c0_dim[2] = (uint32_t)d->z;
@@ -7044,9 +7564,9 @@ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
     dc->twin_dispatch = 1;
     bind_resources(ex, info);
     dc->twin_dispatch = 0;
-    note_upscaler(ex, cs, info, d);
-    int blit = mvk_upscale_blit(ex, cs, info, d);
-    int dlss = blit ? 0 : dlss_upscale(ex, cs, info, d);
+    note_upscaler(ex, is_upscaler);
+    int blit = mvk_upscale_blit(ex, cs, is_upscaler);
+    int dlss = blit ? 0 : dlss_upscale(ex, cs, is_upscaler);
     if (dlss) vk_exec_draw_new_cb(ex), ex->dirty = VK_EXEC_DIRTY_ALL;   // NGX left its own pipeline, descriptors and state
     if (dlss < 0) {                    // it failed: the game's upscaler runs on its own binds again
         bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, p);
@@ -7055,7 +7575,7 @@ static void op_dispatch(VkExec *ex, const p_dispatch *d) {
         dc->twin_dispatch = 0;
         dlss = 0;
     }
-    if (!blit && !dlss) blit = native_aa_copy(ex, cs, info, d);   // a transfer write, as the blit
+    if (!blit && !dlss) blit = native_aa_copy(ex, d, is_upscaler);   // a transfer write, as the blit
     if (!blit && !dlss) vkCmdDispatch(ex->cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
     ex->recorded++;
     if (!blit && !dlss) vk_exec_note_dispatch(ex);   // only compute work since the barrier above
@@ -7078,8 +7598,8 @@ static void op_dispatch_ind(VkExec *ex, const p_dispatch_ind *d) {
         return warn_once(W_INDIRECT, "indirect dispatch arguments at %#llx are not backed or not aligned: skipped", (unsigned long long)d->ind);
     cb_res(ex);
     dummies_init();
-    int present;
-    const GfxShader *cs = shader_for(ex, NVN_STAGE_CS, &present, NULL, 0);
+    int pres;
+    const GfxShader *cs = shader_for(ex, NVN_STAGE_CS, &pres, NULL, 1);
     if (!cs) return;
     const VkPipeInfo *info = NULL;
     VkPipeline p = vk_pipeline_compute(cs, &info);
@@ -7091,7 +7611,7 @@ static void op_dispatch_ind(VkExec *ex, const p_dispatch_ind *d) {
     bind_pipeline(ex, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     dc->c0_dim[0] = dc->c0_dim[1] = dc->c0_dim[2] = 0;
     c0_lay_set(ex, cs);
-    dc->B.c0_valid[2] = 0;   // a fresh c0 range: the copy below must not change one an earlier dispatch reads
+    if (!dc->c0_lay) dc->B.c0_valid[2] = 0;   // NVN 1 needs a fresh c0 range for the c0+0x200 copy; NVN 2 never patches it
     dc->twin_dispatch = 1;
     bind_resources(ex, info);
     dc->twin_dispatch = 0;
@@ -7287,31 +7807,77 @@ static void op_draw_impl(VkExec *ex, uint32_t op, const void *payload) {
         switch (b->kind) {
         case 0:
             memcpy(&bs, b->bytes, sizeof bs);
-            if (bs.target < 8) ex->pipe.blend[bs.target] = bs, ex->pipe_serial++;
+            if (bs.target < 8 && memcmp(&ex->pipe.blend[bs.target], &bs, sizeof bs))
+                ex->pipe.blend[bs.target] = bs, ex->pipe_serial++;
             break;
-        case 1: memcpy(&ex->pipe.color, b->bytes, sizeof ex->pipe.color); ex->pipe_serial++; break;
-        case 2: memcpy(&ex->pipe.chmask, b->bytes, sizeof ex->pipe.chmask); ex->pipe_serial++; break;
-        case 3: memcpy(&ex->pipe.ms, b->bytes, sizeof ex->pipe.ms); ex->pipe_serial++; break;
-        case 4: memcpy(&ex->pipe.poly, b->bytes, sizeof ex->pipe.poly); ex->pipe_serial++; break;
-        case 5: memcpy(&ex->pipe.ds, b->bytes, sizeof ex->pipe.ds); ex->pipe_serial++; break;
+        case 1:
+            if (memcmp(&ex->pipe.color, b->bytes, sizeof ex->pipe.color))
+                memcpy(&ex->pipe.color, b->bytes, sizeof ex->pipe.color), ex->pipe_serial++;
+            break;
+        case 2:
+            if (memcmp(&ex->pipe.chmask, b->bytes, sizeof ex->pipe.chmask))
+                memcpy(&ex->pipe.chmask, b->bytes, sizeof ex->pipe.chmask), ex->pipe_serial++;
+            break;
+        case 3:
+            if (memcmp(&ex->pipe.ms, b->bytes, sizeof ex->pipe.ms))
+                memcpy(&ex->pipe.ms, b->bytes, sizeof ex->pipe.ms), ex->pipe_serial++;
+            break;
+        case 4:
+            if (memcmp(&ex->pipe.poly, b->bytes, sizeof ex->pipe.poly))
+                memcpy(&ex->pipe.poly, b->bytes, sizeof ex->pipe.poly), ex->pipe_serial++;
+            break;
+        case 5:
+            if (memcmp(&ex->pipe.ds, b->bytes, sizeof ex->pipe.ds))
+                memcpy(&ex->pipe.ds, b->bytes, sizeof ex->pipe.ds), ex->pipe_serial++;
+            break;
         case 6: memcpy(&ex->point_size, b->bytes, sizeof ex->point_size); break;
-        case 7: memcpy(&ex->pipe.alpha_ref, b->bytes, sizeof ex->pipe.alpha_ref); ex->pipe_serial++; break;
+        case 7:
+            if (memcmp(&ex->pipe.alpha_ref, b->bytes, sizeof ex->pipe.alpha_ref))
+                memcpy(&ex->pipe.alpha_ref, b->bytes, sizeof ex->pipe.alpha_ref), ex->pipe_serial++;
+            break;
         }
         break;
     }
     case OP_BIND_VATTR: {
         const p_bind_vattr *b = payload;
         if (b->first < 0 || b->n < 0 || b->first + b->n > 16) break;
-        memset(ex->pipe.vattr, 0, sizeof ex->pipe.vattr);   // MNG: the new list replaces the old one
-        memcpy(&ex->pipe.vattr[b->first], b->st, sizeof(uint32_t) * (size_t)b->n);
+        uint32_t *va = ex->pipe.vattr;
+        int same = 1;
+        for (int i = 0; i < b->n; i++)
+            if (va[b->first + i] != b->st[i]) { same = 0; break; }
+        if (same) {
+            for (int i = 0; i < b->first; i++)
+                if (va[i] != 0) { same = 0; break; }
+            for (int i = b->first + b->n; same && i < 16; i++)
+                if (va[i] != 0) { same = 0; break; }
+            if (same) break;
+        }
+        for (int i = 0; i < b->first; i++) va[i] = 0;
+        memcpy(&va[b->first], b->st, sizeof(uint32_t) * (size_t)b->n);
+        for (int i = b->first + b->n; i < 16; i++) va[i] = 0;
         ex->pipe_serial++;
         break;
     }
     case OP_BIND_VSTREAM: {
         const p_bind_vstream *b = payload;
         if (b->first < 0 || b->n < 0 || b->first + b->n > 16) break;
-        memset(ex->pipe.vstream, 0, sizeof ex->pipe.vstream);
-        memcpy(&ex->pipe.vstream[b->first], b->st, sizeof(vs_st) * (size_t)b->n);
+        vs_st *vs_ = ex->pipe.vstream;
+        int same = 1;
+        for (int i = 0; i < b->n; i++)
+            if (vs_[b->first + i].stride != b->st[i].stride || vs_[b->first + i].divisor != b->st[i].divisor) {
+                same = 0;
+                break;
+            }
+        if (same) {
+            for (int i = 0; i < b->first; i++)
+                if (vs_[i].stride | vs_[i].divisor) { same = 0; break; }
+            for (int i = b->first + b->n; same && i < 16; i++)
+                if (vs_[i].stride | vs_[i].divisor) { same = 0; break; }
+            if (same) break;
+        }
+        for (int i = 0; i < b->first; i++) vs_[i] = (vs_st){0, 0};
+        memcpy(&vs_[b->first], b->st, sizeof(vs_st) * (size_t)b->n);
+        for (int i = b->first + b->n; i < 16; i++) vs_[i] = (vs_st){0, 0};
         dc->B.vstr_dirty = 0xFFFFu;
         ex->pipe_serial++;
         break;
@@ -7319,18 +7885,27 @@ static void op_draw_impl(VkExec *ex, uint32_t op, const void *payload) {
     case OP_BIND_VBUF: {
         const p_bind_vbuf *b = payload;
         if (b->first < 0 || b->n < 0 || b->first + b->n > 16) break;
-        memcpy(&ex->vbuf[b->first], b->r, sizeof(NVNbufferRange) * (size_t)b->n);
         if (b->first + b->n > ex->vbuf_hi) ex->vbuf_hi = (uint8_t)(b->first + b->n);
         // vk_exec.c par_bind_op repeats these bind cases for slices without the dirty bits: safe because par_flush
         // ends in vk_exec_draw_new_cb, which clears dc->B (vb_valid = 0), so the next draw rebinds every slot.
-        if (b->n) dc->B.vb_dirty |= (uint16_t)(((1u << b->n) - 1u) << b->first);
+        uint16_t dirty = 0;
+        for (int i = 0; i < b->n; i++) {
+            NVNbufferRange *dst = &ex->vbuf[b->first + i];
+            if (dst->address != b->r[i].address || dst->size != b->r[i].size) {
+                *dst = b->r[i];
+                dirty |= (uint16_t)(1u << (b->first + i));
+            }
+        }
+        if (dirty) dc->B.vb_dirty |= dirty;
         break;
     }
     case OP_BIND_UBO: {
         const p_bind_buf *b = payload;
         if (b->stage >= 0 && b->stage < 6 && b->index >= 0 && b->index < 18) {
-            ex->ubo[b->stage][b->index] = *b;
             if (b->stage < 3 && b->index + 1 > ex->ubo_hi[b->stage]) ex->ubo_hi[b->stage] = (uint8_t)(b->index + 1);
+            p_bind_buf *dst = &ex->ubo[b->stage][b->index];
+            if (dst->addr == b->addr && dst->size == b->size && dst->stage == b->stage && dst->index == b->index) break;
+            *dst = *b;
         }
         dc->bind_gen++;
         break;
@@ -7351,8 +7926,10 @@ static void op_draw_impl(VkExec *ex, uint32_t op, const void *payload) {
     case OP_BIND_SSBO: {
         const p_bind_buf *b = payload;
         if (b->stage >= 0 && b->stage < 6 && b->index >= 0 && b->index < 16) {
-            ex->ssbo[b->stage][b->index] = *b;
             if (b->stage < 3 && b->index + 1 > ex->ssbo_hi[b->stage]) ex->ssbo_hi[b->stage] = (uint8_t)(b->index + 1);
+            p_bind_buf *dst = &ex->ssbo[b->stage][b->index];
+            if (dst->addr == b->addr && dst->size == b->size && dst->stage == b->stage && dst->index == b->index) break;
+            *dst = *b;
             dc->ssbo_serial[b->stage]++;
         } else {   // past the table: dropped (NVN 2 binds more storage buffers per stage than NVN 1's 16)
             static uint64_t seen[6];
@@ -7364,11 +7941,19 @@ static void op_draw_impl(VkExec *ex, uint32_t op, const void *payload) {
     }
     case OP_BIND_TEX: {
         const p_bind_handles *b = payload;
-        if (bind_handles(b->stage >= 0 && b->stage < 6 ? ex->tex[b->stage] : NULL, 128, b) &&
-            b->stage < 3 && b->first + b->n > ex->tex_hi[b->stage])
-            ex->tex_hi[b->stage] = (uint8_t)(b->first + b->n);
+        if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->n >= 0 && b->n <= 32 && b->first + b->n <= 128) {
+            if (b->stage < 3 && b->first + b->n > ex->tex_hi[b->stage]) ex->tex_hi[b->stage] = (uint8_t)(b->first + b->n);
+            uint64_t *dst = &ex->tex[b->stage][b->first];
+            int changed = 0;
+            for (int i = 0; i < b->n; i++)
+                if (dst[i] != b->h[i]) { dst[i] = b->h[i]; changed = 1; }
+            if (!changed) break;
+        } else {
+            bind_handles(b->stage >= 0 && b->stage < 6 ? ex->tex[b->stage] : NULL, 128, b);
+        }
         ex->tex_serial++;
         if (b->stage == NVN_STAGE_FS) ex->fs_tex_serial++;
+        else if (b->stage == NVN_STAGE_CS) dc->cs_tex_serial++;
         dc->bind_gen++;
         break;
     }
@@ -7381,10 +7966,18 @@ static void op_draw_impl(VkExec *ex, uint32_t op, const void *payload) {
     }
     case OP_BIND_IMG: {
         const p_bind_handles *b = payload;
-        if (bind_handles(b->stage >= 0 && b->stage < 6 ? ex->img[b->stage] : NULL, 32, b) &&
-            b->stage < 3 && b->first + b->n > ex->img_hi[b->stage])
-            ex->img_hi[b->stage] = (uint8_t)(b->first + b->n);
+        if (b->stage >= 0 && b->stage < 6 && b->first >= 0 && b->n >= 0 && b->n <= 32 && b->first + b->n <= 32) {
+            if (b->stage < 3 && b->first + b->n > ex->img_hi[b->stage]) ex->img_hi[b->stage] = (uint8_t)(b->first + b->n);
+            uint64_t *dst = &ex->img[b->stage][b->first];
+            int changed = 0;
+            for (int i = 0; i < b->n; i++)
+                if (dst[i] != b->h[i]) { dst[i] = b->h[i]; changed = 1; }
+            if (!changed) break;
+        } else {
+            bind_handles(b->stage >= 0 && b->stage < 6 ? ex->img[b->stage] : NULL, 32, b);
+        }
         ex->tex_serial++;   // the shader memo's handle check (feedback_scan reads only textures: a rescan at most)
+        if (b->stage == NVN_STAGE_CS) dc->cs_tex_serial++;
         dc->bind_gen++;
         break;
     }
@@ -7608,8 +8201,9 @@ void vk_exec_draw_rebase(VkExec *ex) {
     }
     DrawCtx *const dc = DC_OF(ex);
     dc->bind_gen++;
+    dc->cs_tex_serial++;
     for (int i = 0; i < 6; i++) dc->ssbo_serial[i]++;
-    dc->SM.valid = 0, dc->PM.valid = 0, dc->TR.info = NULL, dc->TW_MEMO.valid = 0;
+    dc->SM.valid = 0, dc->PM.valid = 0, dc->PM.pk_valid = 0, dc->TR.info = NULL, dc->TW_MEMO.valid = 0;
     dc->fb_memo[0].sh = dc->fb_memo[1].sh = dc->fb_memo[2].sh = NULL;
     vk_exec_draw_new_cb(ex);
 }
@@ -7655,10 +8249,11 @@ static DrawCtx *ctx_new(void) {
     memset(&c->rs_lists, 0, sizeof c->rs_lists);
     c->rs_last = NULL, c->rs_last_l = NULL;
     memset(c->AC, 0, sizeof c->AC), memset(c->FM, 0, sizeof c->FM), memset(c->TD, 0, sizeof c->TD);   // keyed by this thread's contexts
+    memset(c->CSM, 0, sizeof c->CSM), memset(c->CPM, 0, sizeof c->CPM);
     memset(&c->B, 0, sizeof c->B);
     memset(&c->BSF, 0, sizeof c->BSF), memset(&c->DIG, 0, sizeof c->DIG);
     c->pools_created = 0, c->pools_taken = 0;
-    c->SM.valid = 0, c->PM.valid = 0, c->RS.info = NULL, c->DP.active = 0;
+    c->SM.valid = 0, c->PM.valid = 0, c->PM.pk_valid = 0, c->RS.info = NULL, c->DP.active = 0;
     c->stagem_last = -1, c->TW_MEMO.valid = 0;
     memset(c->fb_memo, 0, sizeof c->fb_memo);
     memset(&c->helper_frame, 0, sizeof c->helper_frame);
@@ -7739,6 +8334,7 @@ int vk_exec_draw_inline_ok(const VkExec *ex) { return !dp_on(DC_OF(ex)); }
 void vk_exec_draw_binds_dirty(VkExec *ex) {
     DrawCtx *dc = DC_OF(ex);
     dc->bind_gen++;
+    dc->cs_tex_serial++;
     for (int i = 0; i < 6; i++) dc->ssbo_serial[i]++;
 }
 

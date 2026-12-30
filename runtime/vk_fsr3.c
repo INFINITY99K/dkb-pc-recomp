@@ -152,22 +152,21 @@ static struct {
 
 static const VkImageSubresourceRange ALL = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1};
 
-static uint64_t frames_now(void) { return __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED); }
-
-// The setting is read once a frame (the draws ask for it thousands of times): a change from the menu takes effect at the
-// next frame.
+// Cached by cfg_version (the draws ask for it thousands of times): a change from the menu takes effect immediately.
 int vk_fsr3_wanted(void) {
-    static uint64_t seen = ~0ull;
-    static int chosen;
-    uint64_t f = frames_now();
-    if (f != __atomic_load_n(&seen, __ATOMIC_RELAXED)) {
-        // (upscaler = fsr4 without AMD's DLLs, or off Windows, runs this path, and upscaler = xess without Intel's)
+    static unsigned seen = ~0u;
+    static int mode; // 0=other, 1=fsr3, 2=fsr4, 3=xess
+    unsigned v0 = cfg_version();
+    if (__builtin_expect(v0 != __atomic_load_n(&seen, __ATOMIC_RELAXED), 0)) {
         const char *up = cfg_value("DKB_UPSCALER");
-        __atomic_store_n(&chosen, !strcmp(up, "fsr3") || (!strcmp(up, "fsr4") && !vk_fsr4_wanted()) ||
-                                  (!strcmp(up, "xess") && !vk_xess_wanted()), __ATOMIC_RELAXED);
-        __atomic_store_n(&seen, f, __ATOMIC_RELAXED);
+        int m = !strcmp(up, "fsr3") ? 1 : !strcmp(up, "fsr4") ? 2 : !strcmp(up, "xess") ? 3 : 0;
+        __atomic_store_n(&mode, m, __ATOMIC_RELAXED);
+        __atomic_store_n(&seen, v0, __ATOMIC_RELAXED);
     }
-    return __atomic_load_n(&chosen, __ATOMIC_RELAXED) && !__atomic_load_n(&G.failed, __ATOMIC_RELAXED);
+    int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
+    // (upscaler = fsr4 without AMD's DLLs, or off Windows, runs this path, and upscaler = xess without Intel's)
+    int chosen = m == 1 || (m == 2 && !vk_fsr4_wanted()) || (m == 3 && !vk_xess_wanted());
+    return chosen && !__atomic_load_n(&G.failed, __ATOMIC_RELAXED);
 }
 
 static int fail(const char *why) {

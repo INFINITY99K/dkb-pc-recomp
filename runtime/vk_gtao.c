@@ -53,13 +53,13 @@ static float knob(const char *name, float def) {
 // 0 off, 1 medium (step 1 at half the size each way), 2 high. Read once a frame: vk_gtao_wanted runs at every draw
 // (vk_scene_wanted), on the replay thread and the DKB_REPLAY_PAR helpers, and cfg_value is a getenv and a table scan.
 static int level(void) {
-    static uint64_t seen = ~0ull;
+    static unsigned seen = ~0u;
     static int lv;
-    uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
-    if (f != __atomic_load_n(&seen, __ATOMIC_RELAXED)) {
+    unsigned v0 = cfg_version();
+    if (__builtin_expect(v0 != __atomic_load_n(&seen, __ATOMIC_RELAXED), 0)) {
         const char *v = cfg_value("DKB_AO");
         __atomic_store_n(&lv, !strcmp(v, "high") ? 2 : !strcmp(v, "medium") ? 1 : 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&seen, f, __ATOMIC_RELAXED);
+        __atomic_store_n(&seen, v0, __ATOMIC_RELAXED);
     }
     return __atomic_load_n(&lv, __ATOMIC_RELAXED);
 }
