@@ -47,7 +47,7 @@
 #define replay_tid prof_replay_tid
 
 #define PROF_SLOTS (1u << 16)   // Rip hash table, open addressing; a full table drops new Rips
-#define PROF_TOP 4000           // more than the 200 asked for: the report sums per function
+#define PROF_TOP 65536          // dump all captured RIPs for Sample PGO (.afdo) conversion
 #define PROF_THREADS 512
 #define STK_SLOTS (1u << 15)      // call-chain hash table, open addressing; a full table drops new chains
 #define PROF_STACKS 6000
