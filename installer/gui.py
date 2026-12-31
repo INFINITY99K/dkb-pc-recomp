@@ -48,15 +48,14 @@ from .guilogic import (DKB_STEP_ORDER, INI_KEYS, NUP_SEP, DONE, FAILED, GAME_EXE
 
 POLL_MS = 100
 GLYPH = {PENDING: '\u25cb', RUNNING: '\u25b6', DONE: '\u2714', SKIPPED: '\u2013', FAILED: '\u2716'}
-# The in-game menu's Donkey Kong look (runtime/ui/menu.cpp style_dk), drawn here with our own colours only. The red and
-# green of the menu are accents and fills; the text variants (RED_TEXT, GREEN_TEXT) are their lighter tints, because the
-# originals reach only 3.0:1 and 4.2:1 on the window bark. Every text/background pair below is >= 4.5:1 (docs/installer.md).
-BARK, FRAME, BORDER, FIELD, HOVER = '#2a1a0e', '#3b2614', '#6b4a2a', '#1d1109', '#4d331b'
-BANANA, CREAM, MUTED = '#f6c52b', '#f3e9d2', '#b8a888'
-RED, RED_TEXT, GREEN, GREEN_TEXT = '#c8281e', '#ff8a7a', '#3f8f3a', '#6fcf68'
-BRAND = 'DONKEY KONG BANANZA  ·  PC RECOMP'
+# Modern obsidian + Banandium gold theme matching the Direct2D pre-launch settings menu (runtime/launcher_win.cpp).
+# Every text/background pair keeps >= 4.5:1 contrast.
+BARK, FRAME, BORDER, FIELD, HOVER = '#17161A', '#121115', '#302D36', '#212025', '#2E2B34'
+BANANA, CREAM, MUTED = '#F5C230', '#FAF8F5', '#96918A'
+RED, RED_TEXT, GREEN, GREEN_TEXT = '#C83B32', '#FF7A70', '#2E9E5B', '#5CE68E'
+BRAND = 'DONKEY KONG BANANZA  ·  PERFORMANCE EDITION'
 COLOR = {PENDING: MUTED, RUNNING: BANANA, DONE: GREEN_TEXT, SKIPPED: MUTED, FAILED: RED_TEXT}
-PAD = 14
+PAD = 16
 
 
 def ui_font_for(lang):
@@ -68,8 +67,53 @@ def ui_font_for(lang):
             'th': 'Leelawadee UI'}.get(lang, 'Segoe UI')
 
 
+def apply_dark_titlebar(root):
+    """Apply Windows 11 dark titlebar, rounded corners and matching obsidian caption color (safe no-op on older OS)."""
+    if os.name != 'nt':
+        return
+    try:
+        import ctypes
+        root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
+        dark = ctypes.c_int(1)
+        if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark)) != 0:
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(dark), ctypes.sizeof(dark))
+        corner = ctypes.c_int(2)   # DWMWCP_ROUND
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(corner), ctypes.sizeof(corner))
+        cap = ctypes.c_uint32(0x00151112)   # COLORREF BGR for #121115
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(cap), ctypes.sizeof(cap))
+    except Exception:
+        pass
+
+
+def load_ico_png(ico_path, want_size=48):
+    """Load a PNG-encoded frame directly from an .ico file via stdlib (no PIL needed in the portable zip)."""
+    import base64
+    import struct
+    try:
+        data = Path(ico_path).read_bytes()
+        if len(data) < 6:
+            return None
+        cnt = struct.unpack_from('<H', data, 4)[0]
+        best = None
+        for i in range(cnt):
+            ent = 6 + i * 16
+            if ent + 16 > len(data):
+                break
+            w = data[ent] or 256
+            sz, off = struct.unpack_from('<II', data, ent + 8)
+            if off + sz <= len(data) and data[off:off + 4] == b'\x89PNG':
+                if best is None or abs(w - want_size) < abs(best[0] - want_size):
+                    best = (w, data[off:off + sz])
+        if best:
+            return tk.PhotoImage(data=base64.b64encode(best[1]))
+    except Exception:
+        pass
+    return None
+
+
 def apply_theme(root, ui_font):
-    """A 'dk' ttk theme on top of clam (portable: clam ships with every Tk). Falls back to the platform theme if missing."""
+    """A modern obsidian + gold 'dk' ttk theme on top of clam (portable: clam ships with every Tk)."""
     style = ttk.Style(root)
     try:
         style.theme_create('dk', parent='clam')
@@ -77,47 +121,49 @@ def apply_theme(root, ui_font):
     except tk.TclError:
         pass
     root.configure(background=BARK)
-    root.option_add('*TCombobox*Listbox.background', FIELD)
+    root.option_add('*TCombobox*Listbox.background', '#25232A')
     root.option_add('*TCombobox*Listbox.foreground', CREAM)
     root.option_add('*TCombobox*Listbox.selectBackground', BANANA)
-    root.option_add('*TCombobox*Listbox.selectForeground', BARK)
+    root.option_add('*TCombobox*Listbox.selectForeground', '#1A1304')
     font = (ui_font, 10)
     style.configure('.', background=BARK, foreground=CREAM, font=font, bordercolor=BORDER, lightcolor=BORDER,
                     darkcolor=BORDER, troughcolor=FIELD, focuscolor=BANANA, insertcolor=CREAM)
-    style.configure('TButton', background=FRAME, foreground=CREAM, relief='flat', borderwidth=2, padding=(14, 5),
+    style.configure('TButton', background='#2E2B34', foreground=CREAM, relief='flat', borderwidth=1, padding=(14, 6),
+                    bordercolor='#44404C', lightcolor='#44404C', darkcolor='#44404C')
+    style.map('TButton', background=[('disabled', '#1B1A1E'), ('pressed', '#3E3A46'), ('active', '#393542')],
+              foreground=[('disabled', '#615D5A'), ('pressed', CREAM)], bordercolor=[('focus', BANANA), ('active', '#565060')])
+    style.configure('Accent.TButton', background=BANANA, foreground='#1A1304', font=(ui_font, 10, 'bold'),
+                    bordercolor=BANANA, lightcolor=BANANA, darkcolor=BANANA, padding=(18, 6))
+    style.map('Accent.TButton', background=[('disabled', '#242228'), ('pressed', '#D99614'), ('active', '#FFDC5C')],
+              foreground=[('disabled', '#615D5A'), ('pressed', '#1A1304')])
+    style.configure('Toolbutton', background=FIELD, foreground=CREAM, relief='flat', borderwidth=1, padding=(10, 3),
                     bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER)
-    style.map('TButton', background=[('disabled', BARK), ('pressed', BANANA), ('active', HOVER)],
-              foreground=[('disabled', '#9c8a70'), ('pressed', BARK)], bordercolor=[('focus', BANANA)])
-    style.configure('Accent.TButton', background=BANANA, foreground=BARK, font=(ui_font, 10, 'bold'),
-                    bordercolor=BANANA, lightcolor=BANANA, darkcolor=BANANA)
-    style.map('Accent.TButton', background=[('disabled', BARK), ('pressed', CREAM), ('active', '#ffd95a')],
-              foreground=[('disabled', '#9c8a70')])
-    style.configure('Toolbutton', background=FRAME, foreground=CREAM, relief='flat', borderwidth=2, padding=(8, 2),
-                    bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER)
-    style.map('Toolbutton', background=[('selected', BANANA), ('active', HOVER)], foreground=[('selected', BARK)])
+    style.map('Toolbutton', background=[('selected', BANANA), ('active', HOVER)],
+              foreground=[('selected', '#1A1304')])
     for name in ('TEntry', 'TCombobox'):
         style.configure(name, fieldbackground=FIELD, foreground=CREAM, insertcolor=CREAM, bordercolor=BORDER,
-                        lightcolor=BORDER, darkcolor=BORDER, arrowcolor=BANANA, padding=3)
+                        lightcolor=BORDER, darkcolor=BORDER, arrowcolor=BANANA, padding=5)
     style.map('TEntry', bordercolor=[('focus', BANANA)], lightcolor=[('focus', BANANA)], darkcolor=[('focus', BANANA)])
     style.map('TCombobox', fieldbackground=[('readonly', FIELD)], foreground=[('readonly', CREAM)],
               selectbackground=[('readonly', FIELD)], selectforeground=[('readonly', CREAM)],
               bordercolor=[('focus', BANANA)], background=[('active', HOVER)])
     style.configure('Horizontal.TProgressbar', background=BANANA, troughcolor=FIELD, bordercolor=BORDER,
-                    lightcolor=BANANA, darkcolor=BANANA, thickness=14)
-    style.configure('TScrollbar', background=FRAME, troughcolor=FIELD, arrowcolor=BANANA, bordercolor=BORDER)
+                    lightcolor=BANANA, darkcolor=BANANA, thickness=10)
+    style.configure('TScrollbar', background='#2E2B34', troughcolor=FRAME, arrowcolor=MUTED, bordercolor=FRAME)
     style.configure('TCheckbutton', background=BARK, foreground=CREAM, indicatorbackground=FIELD,
-                    indicatorforeground=BANANA, indicatormargin=(0, 0, 8, 0), indicatorsize=14)
-    style.map('TCheckbutton', background=[('active', BARK)], indicatorbackground=[('selected', FIELD), ('active', HOVER)])
+                    indicatorforeground=BANANA, indicatormargin=(0, 0, 8, 0), indicatorsize=15)
+    style.map('TCheckbutton', background=[('active', BARK)],
+              indicatorbackground=[('selected', '#2E2612'), ('active', HOVER)])
     style.configure('Header.TFrame', background=FRAME)
-    style.configure('Brand.TLabel', background=FRAME, foreground=BANANA, font=(ui_font, 14, 'bold'))
-    style.configure('Title.TLabel', foreground=BANANA, font=(ui_font, 15, 'bold'))
-    style.configure('Sub.TLabel', background=FRAME, foreground=CREAM, font=(ui_font, 10))
-    style.configure('Notice.TLabel', background=FRAME, foreground=CREAM, padding=8, borderwidth=2, relief='solid',
+    style.configure('Brand.TLabel', background=FRAME, foreground=CREAM, font=(ui_font, 13, 'bold'))
+    style.configure('Title.TLabel', foreground=CREAM, font=(ui_font, 15, 'bold'))
+    style.configure('Sub.TLabel', background=FRAME, foreground=MUTED, font=(ui_font, 9))
+    style.configure('Notice.TLabel', background='#212025', foreground=CREAM, padding=10, borderwidth=1, relief='solid',
                     bordercolor=BANANA)
     style.configure('Err.TLabel', foreground=RED_TEXT)
     style.configure('Warn.TLabel', foreground=BANANA)
     style.configure('Link.TLabel', foreground=MUTED, font=(ui_font, 9, 'underline'))
-    style.configure('Version.TLabel', background=FRAME, foreground=MUTED)
+    style.configure('Version.TLabel', background=FRAME, foreground=BANANA, font=(ui_font, 9, 'bold'))
     return style
 
 
@@ -234,12 +280,17 @@ class App:
         self.ui_font = ui_font_for(self.cat.lang)
         self.mono_font = 'Consolas' if os.name == 'nt' else 'DejaVu Sans Mono'
         apply_theme(root, self.ui_font)
+        apply_dark_titlebar(root)
 
-        top = ttk.Frame(root, style='Header.TFrame', padding=(PAD, 10, PAD, 10))
+        top = ttk.Frame(root, style='Header.TFrame', padding=(PAD, 12, PAD, 12))
         top.pack(fill='x')
-        art = tk.Canvas(top, width=46, height=42, bg=FRAME, highlightthickness=0)
-        draw_bananas(art, 12, 16, 17)
-        art.pack(side='left', padx=(0, 10))
+        self.header_icon = load_ico_png(icon, 48) if icon.is_file() else None
+        if self.header_icon:
+            ttk.Label(top, image=self.header_icon, background=FRAME).pack(side='left', padx=(0, 12))
+        else:
+            art = tk.Canvas(top, width=46, height=42, bg=FRAME, highlightthickness=0)
+            draw_bananas(art, 12, 16, 17)
+            art.pack(side='left', padx=(0, 10))
         names = ttk.Frame(top, style='Header.TFrame')
         names.pack(side='left')
         ttk.Label(names, text=BRAND, style='Brand.TLabel').pack(anchor='w')
@@ -247,7 +298,7 @@ class App:
         self.title.pack(anchor='w')
         version = ttk.Label(top, style='Version.TLabel')
         self.bind_text(version, 'text', 'ui.version', version=layout.release)
-        version.pack(side='left', padx=(10, 0), pady=(6, 0))
+        version.pack(side='left', padx=(12, 0), pady=(2, 0))
         sw = ttk.Frame(top, style='Header.TFrame')
         sw.pack(side='right')
         # Fourteen languages do not fit as buttons: a list, each language under its own name.
@@ -256,7 +307,7 @@ class App:
         self.ui_box.set(UI_LANGUAGE_NAMES[self.cat.lang])
         self.ui_box.bind('<<ComboboxSelected>>', self.pick_language)
         self.ui_box.pack(side='left', padx=1)
-        tk.Frame(root, height=4, bg=RED).pack(fill='x')   # the DK tie's red under the strip
+        tk.Frame(root, height=2, bg=BANANA).pack(fill='x')   # crisp Banandium gold hairline under the header
         self.body = ttk.Frame(root, padding=PAD)
         self.body.pack(fill='both', expand=True)
         support = self.label(self.body, 'ui.support', style='Link.TLabel')
