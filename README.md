@@ -67,6 +67,7 @@ Measured on a Ryzen 7 8845HS + RTX 4070 (`scene_res = full`, base 3.2.0 dump):
 ### Compatibility note
 
 - **RecompLauncher support has been removed.** Performance Edition ships its own built-in pre-launch settings menu and standalone installer flow (`DKB-Launcher.exe` / `DKB-Setup.exe`) and is not packaged for RecompLauncher (`recomplauncher.json` and the duplicate `DKB-Recomp.exe` have been stripped).
+- **Windows 10/11 x64 only.** The XMM2 SIMD lowering, Direct2D/DirectWrite launcher, and runtime/memory optimizations target Windows x86-64; Linux and macOS builds are not supported on this fork.
 
 ## Default `dkb.ini` flags
 
@@ -97,13 +98,6 @@ splash = 0
 
 Set `DKB_NO_UPDATE_CHECK=1` (or uncheck update checks in the launcher) to disable GitHub release checks.
 Detailed installer docs: [docs/installer.md](docs/installer.md).
-
-### Linux & macOS (preview)
-
-Linux (`DKB-Setup-<version>-linux-x86_64.tar.gz`, x86-64/aarch64 AppImages) and macOS
-(`DKB-Setup-<version>-macos-arm64.zip`) packages build from the same source tree using `setup.sh` / `setup.command`;
-see [docs/building.md](docs/building.md) and [docs/installer.md](docs/installer.md). The Direct2D pre-launch menu is
-Windows-only (`runtime/launcher_sdl.c` is a no-op stub on other platforms).
 
 ## Building from source
 

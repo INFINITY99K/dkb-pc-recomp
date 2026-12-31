@@ -1,19 +1,17 @@
 name: DKB setup zip
 
-# Builds DKB-Setup-<version>-windows.zip (the portable tools, the source and the installer GUI) and the Linux and macOS
-# source packages DKB-Setup-<version>-linux-x86_64.tar.gz and -macos-arm64.zip (tools/make_release_posix.py), and the self-contained Linux AppImages (x86-64 and AArch64), with no game data.
-# Beside the Windows zip, make_release.py writes DKB-Launcher.exe and dkb-release.txt, the manifest the launcher updates
-# from (docs/installer.md, "Launcher and updates"); the release must carry all three under these names.
-# A manual run or a push to a tag only uploads the zips as workflow artifacts; a tag named v* also publishes them as a
-# GitHub release with the notes of .github/release-notes.md (0.x is experimental, see issue #85): v0.4.2 as the latest
-# release, v0.4.2-rc1 as a pre-release, which the launcher never offers (tools/check_release.py).
+# Builds DKB-Setup-<version>-windows.zip (the portable tools, the source and the installer GUI), DKB-Launcher.exe,
+# and dkb-release.txt (the manifest the launcher updates from; docs/installer.md, "Launcher and updates"), with no
+# game data. Windows x64 only.
+# A manual run only uploads the zip as a workflow artifact; a tag named v* also publishes it as a GitHub release
+# with the notes of .github/release-notes.md (tools/check_release.py).
 
 on:
   workflow_dispatch:
   push:
     tags: ["v*"]
 
-# The build jobs only read the repository; only the publish job, which runs nothing but GitHub's own checkout and
+# The build job only reads the repository; only the publish job, which runs nothing but GitHub's own checkout and
 # artifact download, may write a release.
 permissions:
   contents: read
@@ -45,136 +43,9 @@ jobs:
             build/release/dkb-release.txt
           if-no-files-found: error
 
-  linux:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - uses: astral-sh/setup-uv@v5
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "10.0.x"
-      - name: Install the build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang lld ninja-build make cmake libopus-dev libvpx-dev libzstd-dev libvulkan-dev spirv-tools
-      - name: Install SDL3 (not in Ubuntu 24.04)
-        run: |
-          # outside the checkout: check_content scans the working tree and the SDL sources hold files over its size limit
-          cd "$RUNNER_TEMP"
-          curl -fsSL https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz | tar xz
-          cmake -S SDL3-3.4.18 -B sdl-build -G Ninja -DSDL_TESTS=OFF -DSDL_UNIX_CONSOLE_BUILD=ON -DCMAKE_BUILD_TYPE=Release
-          cmake --build sdl-build
-          sudo cmake --install sdl-build
-      - run: python tools/check_content.py
-      - run: python tools/make_release_posix.py --platform linux --pack
-      - name: Check the package from its own folder
-        run: |
-          cd build/release/DKB-Setup-*-linux
-          ./setup.sh --check
-          uv venv --python 3.12 .venv
-          uv pip install --python .venv/bin/python -r tools/requirements-installer.txt
-          .venv/bin/python -m installer --help
-      - name: Fetch uv and the .NET SDK into the package, as on SteamOS
-        run: |
-          # The runner's uv comes from setup-uv, outside /usr/bin, and its /usr/bin/dotnet reaches the .NET 10 SDK
-          # setup-dotnet put in /usr/share/dotnet. With that link moved away, DOTNET_ROOT unset and PATH cut to
-          # /usr/bin:/bin, the check sees what a Steam Deck sees and setup.sh's fetch_tools downloads both.
-          sudo mv /usr/bin/dotnet /usr/bin/dotnet.hidden
-          unset DOTNET_ROOT
-          cd build/release/DKB-Setup-*-linux
-          PATH=/usr/bin:/bin ./setup.sh --fetch-tools
-          ./build/tools/dotnet/dotnet --list-sdks | grep -q '^10\.'
-          if [ -x build/tools/bin/uv ]; then ./build/tools/bin/uv --version; fi
-          PATH=/usr/bin:/bin ./setup.sh --check
-          rm -rf build/tools
-          sudo mv /usr/bin/dotnet.hidden /usr/bin/dotnet
-      - uses: actions/upload-artifact@v4
-        with:
-          name: DKB-Setup-linux
-          path: build/release/DKB-Setup-*-linux-x86_64.tar.gz
-          if-no-files-found: error
-
-  macos:
-    runs-on: macos-latest   # Apple silicon; macos-14 is not offered to this repository
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - uses: astral-sh/setup-uv@v5
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "10.0.x"
-      - name: Install the build dependencies
-        run: brew install llvm ninja sdl3 molten-vk vulkan-headers vulkan-loader opus libvpx zstd spirv-tools spirv-cross
-      - run: python tools/check_content.py
-      - run: python tools/make_release_posix.py --platform macos --pack
-      - name: Check the package from its own folder
-        run: |
-          cd build/release/DKB-Setup-*-macos
-          ./setup.command --check
-          uv venv --python 3.12 .venv
-          uv pip install --python .venv/bin/python -r tools/requirements-installer.txt
-          .venv/bin/python -m installer --help
-      - uses: actions/upload-artifact@v4
-        with:
-          name: DKB-Setup-macos
-          path: build/release/DKB-Setup-*-macos-arm64.zip
-          if-no-files-found: error
-
-  appimage:
-    # The AppImage is built on the machine it is for (tools/make_release_linux.py follows the runner's architecture):
-    # x86-64, and AArch64 on GitHub's arm64 runners.
-    strategy:
-      # Until the aarch64 leg has a few green runs (it depends on archive.debian.org), its failure neither cancels the
-      # x86_64 leg nor fails the job that publish and the release wait on.
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            runner: ubuntu-24.04
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    continue-on-error: ${{ matrix.arch == 'aarch64' }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Fetch refs
-        run: sh tools/fetch_refs.sh
-      - name: Fetch the release toolchain
-        run: python tools/make_release_linux.py --fetch-toolchain --out build/ci-toolchain
-      - name: Build the self-contained AppImage in the pinned container (as in dkb-linux.yml)
-        run: |
-          python tools/make_release_linux.py --game dkb --stub             --out build/release/DKB-Setup-linux             --appimage "build/release/DKB-Setup-$(cat VERSION)+$(git rev-parse --short HEAD)-${{ matrix.arch }}.AppImage"             --ci-container
-      - name: Smoke-test the AppImage
-        env:
-          DKB_SETUP_HOME: ${{ runner.temp }}/dkb-setup
-        run: xvfb-run -a ./build/release/DKB-Setup-*-${{ matrix.arch }}.AppImage --appimage-extract-and-run --selftest
-      - uses: actions/upload-artifact@v4
-        with:
-          name: DKB-Setup-appimage-${{ matrix.arch }}
-          path: |
-            build/release/DKB-Setup-*-${{ matrix.arch }}.AppImage
-          if-no-files-found: error
-
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [zip, linux, macos, appimage]
+    needs: [zip]
     runs-on: ubuntu-24.04
     permissions:
       contents: write   # gh release create
@@ -198,4 +69,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           KIND: ${{ steps.manifest.outputs.kind }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/DKB-Setup-* dist/DKB-Launcher.exe dist/dkb-release.txt --repo "$GITHUB_REPOSITORY" "--$KIND" --title "DKB Recomp $GITHUB_REF_NAME" --notes-file .github/release-notes.md --generate-notes
+          gh release create "$GITHUB_REF_NAME" dist/DKB-Setup-*-windows.zip dist/DKB-Launcher.exe dist/dkb-release.txt --repo "$GITHUB_REPOSITORY" "--$KIND" --title "DKB Recomp $GITHUB_REF_NAME" --notes-file .github/release-notes.md --generate-notes

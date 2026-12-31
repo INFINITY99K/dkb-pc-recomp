@@ -39,6 +39,7 @@ Measured on a Ryzen 7 8845HS + RTX 4070 (`scene_res = full`, 3.2.0 dump):
 - Updated `installer/gui.py` to match the obsidian/gold theme with a header banana icon and Win11 dark titlebar/rounded corners.
 - Updated `installer/update.py` to check `INFINITY99K/dkb-pc-recomp` releases.
 - Removed incompatible RecompLauncher packaging (`tools/release/recomplauncher.json` and duplicate `DKB-Recomp.exe`).
+- Release packages are **Windows 10/11 x64 only** (Linux and macOS jobs removed from the release workflow).
 
 ## Download
 
@@ -47,9 +48,6 @@ Measured on a Ryzen 7 8845HS + RTX 4070 (`scene_res = full`, 3.2.0 dump):
 | `DKB-Launcher.exe` | Windows 10/11 x64 | Recommended. Downloads the tools zip, verifies SHA-256, builds from your dump, and checks for future updates. |
 | `DKB-Setup-1.0.0-windows.zip` | Windows 10/11 x64 | Full offline-ready tools bundle with the modernized GUI setup. |
 | `dkb-release.txt` | Launcher manifest | Version, asset sizes, and SHA-256 checksums. |
-| `DKB-Setup-1.0.0-linux-x86_64.tar.gz` | Linux x86-64 | Preview source package (`setup.sh`). |
-| `DKB-Setup-1.0.0-x86_64.AppImage` / `aarch64.AppImage` | Linux | Preview self-contained AppImages. |
-| `DKB-Setup-1.0.0-macos-arm64.zip` | macOS 14.4+ arm64 | Preview source package (`setup.command`). |
 
 ## Credits
 
