@@ -470,46 +470,6 @@ class SourceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             self.assertIsNone(source_inputs(Path(d) / 'gone.nup'))
 
-    def test_launcher_prepare_with_separately_selected_files(self):
-        profile = json.loads((ROOT / 'tools/release/recomplauncher.json').read_text(encoding='utf-8'))
-        slots = {i['id']: i for i in profile['inputs']}
-        self.assertFalse(slots['game'].get('optional', False))
-        for name in ('update', 'dlc'):
-            self.assertTrue(slots[name]['optional'])
-            self.assertEqual(slots[name]['role'], name)
-        with tempfile.TemporaryDirectory() as d:
-            base, update, dlc = (Path(d) / name for name in ('Base game.nup', 'Title update.nup', 'DLC file.nup'))
-            for path in (base, update, dlc):
-                path.touch()
-            for extras in ({}, {'update': update}, {'dlc': dlc}, {'update': update, 'dlc': dlc}):
-                with self.subTest(extras=list(extras)):
-                    paths = {'install': d, 'input:game': base, **{'input:' + k: v for k, v in extras.items()}}
-                    args = []
-                    for arg in profile['prepare']['args']:
-                        for key, path in paths.items():
-                            arg = arg.replace('{' + key + '}', str(path))
-                        if '{input:' not in arg:  # RecompLauncher omits the whole argument for an unpicked input.
-                            args.append(arg)
-                    with patch('installer.bananza.main', return_value=0) as setup:
-                        self.assertEqual(cli_main(args), 0)
-                    options = setup.call_args.args[0]
-                    self.assertTrue(options.prepare)
-                    self.assertEqual(options.dest, Path(d) / 'game')
-                    self.assertEqual(options.nup, [base, *extras.values()])
-                    # Each picked file is known by its launcher input, for `wrong-input update|dlc` lines
-                    self.assertEqual(options.input_files, {str(v.resolve()): k for k, v in extras.items()})
-
-    def test_launcher_profile_rebuilds_from_the_kept_install(self):
-        # prepare.keeps_copy: the copy is one argument (left out without it), the build folder is the first
-        # folders.game, and prepare.done is the marker a --prepare run writes last (installer/bananza.py PREPARE_DONE).
-        from installer.bananza import PREPARE_DONE
-        profile = json.loads((ROOT / 'tools/release/recomplauncher.json').read_text(encoding='utf-8'))
-        prepare = profile['prepare']
-        self.assertTrue(prepare['keeps_copy'])
-        self.assertEqual([a for a in prepare['args'] if '{input:game}' in a], ['--source={input:game}'])
-        self.assertEqual(profile['folders']['game'][0]['path'], '{install}/game')
-        self.assertEqual(prepare['done'], ['{install}/game/' + PREPARE_DONE])
-
     def test_launcher_rerun_without_the_copy_keeps_the_add_ons_apart(self):
         # prepare.keeps_copy: the launcher leaves --source={input:game} out and still passes a picked update or DLC.
         with tempfile.TemporaryDirectory() as d:

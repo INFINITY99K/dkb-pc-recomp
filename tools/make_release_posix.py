@@ -51,8 +51,7 @@ Run
       Further options (--toolchain, --deps, --ninja, --translator, --dotnet, --jobs) are passed through; see
       `.venv/bin/python -m installer --help`.
   {setup} --source PATH --dest DIR
-      The same with your copy as one path: a .nup file, or a folder with exefs/ and romfs/ in it. RecompLauncher runs
-      it this way from recomplauncher.json, with --prepare and --dest set to the game/ folder beside this file.
+      The same with your copy as one path: a .nup file, or a folder with exefs/ and romfs/ in it.
 
 The script never uses sudo and never installs system packages. The build compiles the whole runtime and the generated
 code on your machine and takes a long time. Keep your keys and dumps outside this folder.

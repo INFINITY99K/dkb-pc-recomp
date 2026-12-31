@@ -495,7 +495,7 @@ def copy_tools(out):
                   lambda r, d=d: '__pycache__' in r or (r.endswith('.md') and d != 'vendor/ryujinx'))
 
 
-def build_sources(out, *, setup_program=None):
+def build_sources(out):
     copy_tree(ROOT / 'recomp', out / 'recomp', lambda r: not r.endswith(('.py', '.txt')) or '__pycache__' in r)
     copy_tools(out)
     (out / 'data').mkdir(exist_ok=True)
@@ -504,13 +504,6 @@ def build_sources(out, *, setup_program=None):
         (out / 'data' / 'shader_list.tsv').write_text(text, encoding='utf-8', newline='\n')
     copy_tree(ROOT / 'installer', out / 'installer', lambda r: '__pycache__' in r or r.startswith('launcher/'))
     shutil.copy2(ROOT / 'dkb.ini.example', out / 'dkb.ini.example')
-    if GAME == 'dkb':
-        profile = json.loads((ROOT / 'tools' / 'release' / 'recomplauncher.json').read_text(encoding='utf-8'))
-        if setup_program:   # The bundled installers can both prepare and play. Source packages use play.sh.
-            # prepare.done stays the same on every system: game/.dkb-setup-done, which a --prepare run writes last
-            profile['prepare']['program'] = [setup_program]
-            profile['start'] = {'program': [setup_program], 'args': ['--play', '{install}/game']}
-        (out / 'recomplauncher.json').write_text(json.dumps(profile, indent=2) + '\n', encoding='utf-8')
     shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES.md', out / 'THIRD_PARTY_NOTICES.md')
     for lic in sorted(ROOT.glob('LICENSE*')):   # GPL-3.0-or-later, and MIT for the files from TotK Recomp
         shutil.copy2(lic, out / lic.name)
@@ -549,9 +542,6 @@ def c_wide(text):
 LAUNCHER_TEXT = ('title', 'python_missing', 'confirm', 'checking', 'downloading', 'unpacking', 'no_release', 'network',
                  'checksum', 'unpack_failed', 'write_failed', 'start_failed')
 LAUNCHER = 'DKB-Launcher.exe'   # the standalone download: the same file as the folder's DKB-Setup.exe
-# The same file again, the program recomplauncher.json names for prepare and start: RecompLauncher 0.95 never takes a
-# program named like a setup for the game, so with only DKB-Setup.exe its Play ran bin/ninja.exe (#756).
-GAME_PROGRAM = 'DKB-Recomp.exe'
 DEPENDENT_LOAD_FLAG = '0x800'   # LOAD_LIBRARY_SEARCH_SYSTEM32 for the launcher's static imports (build_launcher)
 
 
@@ -786,10 +776,8 @@ def main():
     build_bin(out, sdl)
     build_deps(out, sdl)
     runtime_lib(out, llvm)
-    build_sources(out, setup_program=GAME_PROGRAM)   # only the dkb profile uses it
+    build_sources(out)
     build_launcher(out, llvm)
-    if GAME == 'dkb':
-        shutil.copy2(out / (GAMES[GAME]['name'] + '.exe'), out / GAME_PROGRAM)
     collect_licenses(out)
     check_folder(out)
     check_bundle(out)

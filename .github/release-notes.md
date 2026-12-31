@@ -1,87 +1,63 @@
-DKB Recomp 0.7.3: a static recompilation of *Donkey Kong Bananza* (Switch 2) to a native Windows exe with a Vulkan renderer. It is still experimental (0.x). This is a patch release on top of 0.7.1 (0.7.2 was never published; its changes are all here): updates that recompile only what changed, a launcher that asks before each update and has a Settings page, achievements through RecompLauncher, the menu and the installer in all 14 languages the game ships, sound that comes back when the output stops, NVIDIA Reflex 2 Frame Warp, and Linux on AArch64.
+**DKB Recomp — Performance Edition v1.0.0** is the first release of the performance-focused fork of
+[Lucas-blip-png/dkb-pc-recomp](https://github.com/Lucas-blip-png/dkb-pc-recomp) (based on `v0.7.3` / `75e470d7`). It
+bundles a full lifter/build/runtime optimization pass, all verified performance flags enabled by default, a
+hardware-accelerated Direct2D/DirectWrite pre-launch settings menu, and a modernized dark/gold setup installer.
 
-**The packages hold no game data, and no release ever will.** You build the game on your own PC from your own dump of **1.0.0 or the 3.2.0 update**, given as a `.nup` or `.nx` file or as ExeFS and RomFS folders. Other updates are not supported.
+> **No game data is included, and no release ever will include any.** You build the game locally from your own legally
+> dumped copy of *Donkey Kong Bananza* (**1.0.0** or **3.2.0** — `.nup`, `.nx`, or ExeFS + RomFS folders).
 
-## What is new since 0.7.1
+## Performance & stability highlights
 
-### Updates in about a minute instead of ten
-- **An update recompiles only what changed.** Until now every update relifted the game and recompiled all 431 objects: on a Ryzen 7 5700X (6 jobs, the default) going from 0.7.1 to the next version took 682 s, 487 of them compiling. The setup now keeps its work folder (`.dkb-setup`, about 1.2 GB) beside the install folder instead of inside each new release folder, keeps the generated C and objects after the install, and compiles from a copy of the runtime that changes only where the files do. On the same PC an update with one runtime file changed took **58 s** (0.8 s of compiling), one with no code change **52 s**. This works the same through RecompLauncher.
-- **The update to 0.7.3 itself still builds everything once**, because the work folder moves. The updates after it are the quick ones.
-- The finish screen's *Delete build files* and `--clean` still free the 1.2 GB if you need the space; the next update then builds everything again.
-- **A full build uses more of your processor (thanks @byronlai99, #811)**: three quarters of the logical processors instead of always 6, as far as the memory allows (8 on a PC with 16 threads and 16 GB, 12 with 32 GB). `--jobs` still sets the number.
+Measured on a Ryzen 7 8845HS + RTX 4070 (`scene_res = full`, 3.2.0 dump):
 
-### The launcher (`DKB-Launcher.exe`)
-- **It asks about each new release (thanks @belezuera, #778)**: it checks when it opens, again every 6 hours while it stays open, and every 15 minutes when it is offline, then asks: *Update now*, *Later* or *Skip this version*. A skipped version stays skipped; a newer one asks again.
-- **Settings before the game starts (#778)**: a Settings page on the home screen for the window mode, output and 3D scene resolution, upscaler, picture shape, frame rate limit, volume, vibration and trigger threshold. It writes the same `dkb.ini` the in-game F1 menu uses, only the rows you change, and *Open dkb.ini* opens the file for everything else.
-- **The DLC folder in the setup window**: the setup form has an optional *DLC folder* row for an extracted add-on content folder (before, only the command line's `--dlc` and RecompLauncher took it).
+- **1620p live gameplay (Turbo ON, unlocked):** 1% lows jumped from **`40.4–46.0 fps` → `58.0–58.8 fps`** (**+28% to +45%**), mean **`86.4–86.8 fps`**, and **`0` frames `>25 ms`** in 7,632 frames (down from `24–32 / min`).
+- **1620p live gameplay (No-Turbo, 60-cap):** **`60.0 fps` mean**, **`52.6–58.0 fps` 1% low**, `1 >25 ms` (`27.1 ms`) in 82.3 s.
+- **1620p live gameplay (No-Turbo, unlocked):** **`77.4–79.3 fps` mean**, **`50.0–53.3 fps` 1% low**, **`0 / 11,598`** frame-bound frames.
+- **1080p Elephant live gameplay (No-Turbo):** **`60.0 fps` mean**, **`51.9 fps` 1% low**, **`0 >25 ms`** in 23.3 s.
+- **`bench_mountain_v2` (No-Turbo, `v2_pfini_1`):** **`75.5 fps` (`13.25 ms`) mean**, worst frame **`44.30 ms`** (down from `64.49 ms`).
+- **Async `pool_fini` deferral:** **`0.0 ms`** waited on queued calls (`80/80` queued in benchmark; `120–129` queued vs `1–6` sync in live gameplay runs).
+- **Binary size:** `dkb.exe` shrank from **`221.0 MB` → `126.6 MB`** (**−42.7%**) with `-O2`, `--gc-sections --icf=safe`, and `--strip-debug` (`.pdata` preserved).
 
-### Achievements through RecompLauncher
-- **The game reports the 56 achievements of the community's RecompLauncher list**: clearing each layer, the bosses and the ending, the five Bananzas, every fossil of a layer, the Challenge Courses and the four Countries, the quizzes, the outfits, the skill tree and more. They are read from your save, so what you already earned counts, and they arrive when the game saves.
-- **They need two things**: starting the game from RecompLauncher, and the list being published there. RecompLauncher's team looked at it and asked for a public release with the achievements in it first, which is this one; the list goes back to them now, and until it is approved RecompLauncher shows none. Without RecompLauncher nothing changes and nothing is sent.
-- Checked on copies of players' saves, where 49 of the 56 are reached. The other seven need more than any of those saves has, so they are only tested on edited ones or not at all: every outfit, every outfit upgraded, the whole skill tree, every Quiztone quiz, every Smashintone challenge, every Bananza Rehearsal, and 20 minutes in DK Artist. Please report one that comes too early or not at all.
+## What changed
 
-### Menu, languages and HUD
-- **The settings menu, the installer window and `DKB-Launcher.exe` speak all 14 languages the game ships**: English, Portuguese, Spanish, French, German, Italian (menu thanks to alewe), Dutch, Polish, Russian, Japanese, Korean, Thai, and Simplified and Traditional Chinese. They follow the system language; `menu_lang` sets the menu's. Corrections from native speakers are welcome.
-- **Hidden HUD elements are really hidden (#704, thanks @SixelAlexiS90)**: the counters and the objective stayed faintly visible at about 15 %.
+### Lifter & build pipeline
+- Added XMM2 SIMD lowering (`recomp/simd_c.py`, `runtime/simd.h`) and fast floating-point modes (`DKB_FAST_FP`, `DKB_FAST_FP_RN` in `runtime/simd_fp.h`).
+- Enabled `-O2`, `-ffunction-sections -fdata-sections`, LLD `--gc-sections --icf=safe`, and `--strip-debug` by default in `tools/build_game.py` (with `--gen-o1`, `--strict-fp`, `--no-gc-icf`, `--keep-debug`, and optional `--pgo-sample PATH`).
 
-### Frame rate and controller
-- **A frame rate limit above 120 is held (#813, thanks @zigzagulouszagger)**: with 144 chosen in F1 > Display, or any higher number in `fps_limit`, the game still stopped at 120 because of a second, hidden ceiling. The number you choose now counts, up to 240, and the menu has a 240 choice. *Monitor refresh* and *Unlimited* still stop at 120 unless `realtime_max_fps` says otherwise.
-- **A dead zone for each stick (thanks @byronlai99, #809)**: F1 > Controls has separate sliders for the left and the right stick. The value you had applies to both until you move one.
+### Kernel, memory, sync & renderer
+- **Kernel & dispatch:** direct virtual-core hand-off at SVC return (`sched_handoff = 1`), spin backoff, and dispatch fast paths.
+- **Vulkan memory & sync:** write-watch thaw backoff, fine-grained `gen_lock`, deferred guest texture reads (`nx2_read_nowait = 1`), ahead-of-read write-back copies (`wb_ahead = 1`), and async `pool_fini` cleanup.
+- **Replay & draw path:** async replay (`replay_async = 1`), batched ring publishing (`rec_batch = 16`), `par_slice_min = 96`, `cs_barrier = game`, `usnap_opt = 1`, compact `PmKey` / `MemoKey`, redundant bind skips, `cfg_version` caching, and deduplicated `prepare_draw_pipe_miss()`.
 
-### Graphics and platforms
-- **NVIDIA Reflex 2 Frame Warp (thanks @wbkepler, #746)**: `reflex2 = 1` moves each finished frame to the newest mouse turn just before it is shown, so the camera feels quicker. Off by default, for NVIDIA cards, and it needs `nvngx_latewarp.dll`, which is not included. Its author tested it on an RTX 5090.
-- **Linux on AArch64 (thanks @joske, #777)**: the runtime, the setup and an AppImage for 64-bit ARM Linux, 16 KiB pages included. Preview: tested by its author on an Apple M4 Max with Arch Linux ARM.
+### Pre-launch settings menu (Windows)
+- New hardware-accelerated **Direct2D + DirectWrite** pre-launch launcher (`runtime/launcher_win.cpp`), dynamically loading `d2d1.dll` and `dwrite.dll` with zero extra DLLs.
+- Warm obsidian/gold/emerald Win11 aesthetic with dark titlebar, rounded corners, real 256×256 banana icon from `dkb.exe`, and VSync-paced animations.
+- 5 tabs (**Display**, **Graphics**, **Performance**, **Controls & Audio**, **Game**), live DLSS/FSR/XeSS DLL detection, `Reset defaults`, and `Don't show launcher on startup` (hold `Shift` or pass `--launcher` to reopen).
+- Terminal console and startup splash screen are hidden by default (`console = 0`, `splash = 0`).
 
-### Sound and logs
-- **Sound that stopped until a restart (#762, thanks @icaromiguelxbox-art)**: some outputs (an HDMI screen, for one) stop asking the game for audio after a while, and the game stayed silent from then on. It now closes the output and opens it again after 3 seconds, and keeps trying at longer intervals. This worked with a simulated stop here; whether it wakes every such output needs reports. The log says when that happens, and when the output moves to another device (a DualSense on USB that reconnects can become Windows' default output, and the sound goes to the controller).
-- **AMD GPU resets (#776, thanks @gagawawa)**: when AMD's Windows driver resets a hung GPU it returns `VK_ERROR_UNKNOWN`, and the log now gets the same report as a lost device: the GPU breadcrumbs that say which submission hung, and the video memory in use.
-- **Under the hood (thanks @brunoweierich-ctrl, #786 to #790)**: a kernel call that wakes every waiter returns what the console's does, a TotK-only guard no longer runs in this game, and unused code is gone.
-- **`DKB_GS_EMULATE=1`** runs the macOS geometry fallback on a GPU that has a geometry stage, so it can be tested on Windows.
-
-## Issues fixed or answered
-
-#704 (faint HUD), #762, #776 (logging), #778, #784, #813. Still waiting on players: #450, #769, #775, #776 (`fmz = 0`), #807.
-
-## Thanks
-
-wbkepler (#746), joske (#777), byronlai99 (#809, #811), brunoweierich-ctrl (#786 to #790), belezuera (#778), alewe (the Italian menu), icaromiguelxbox-art (#762), gagawawa (#776), SixelAlexiS90 (#704), the authors of the achievement list on RecompLauncher, elripalda (the achievements library), and everyone who sent logs, saves and recordings. Thank you.
+### Modernized installer & updater
+- Updated `installer/gui.py` to match the obsidian/gold theme with a header banana icon and Win11 dark titlebar/rounded corners.
+- Updated `installer/update.py` to check `INFINITY99K/dkb-pc-recomp` releases.
+- Removed incompatible RecompLauncher packaging (`tools/release/recomplauncher.json` and duplicate `DKB-Recomp.exe`).
 
 ## Download
 
-| Package | For | Status |
-|---|---|---|
-| `DKB-Launcher.exe` | Windows 10/11 x64 | The simplest way. Put it in a folder of its own and start it. It downloads the tools zip below, checks its SHA-256, builds the game from your dump, has a Settings page, and asks before each later release (docs/installer.md, "Launcher and updates"). |
-| `DKB-Setup-<version>-windows.zip` | Windows 10/11 x64 | Supported. Carries its own tools and the installer window: unpack, run `DKB-Setup.exe`, pick your dump. |
-| `dkb-release.txt` | the launcher | The version, file names, sizes and SHA-256 the launcher checks. |
-| `DKB-Setup-<version>-linux-x86_64.tar.gz` | Linux x86-64, kernel 6.7 or later | Preview. Source package with `setup.sh`. You install the system packages it lists (`./setup.sh --check`), then it runs the command-line installer. |
-| `DKB-Setup-<version>-x86_64.AppImage` | Linux x86-64 (SteamOS, any distribution with glibc 2.31 or later) | Preview. Self-contained: bundles Python, LLVM and a sysroot, so no system packages are needed. Make it executable and run it. |
-| `DKB-Setup-<version>-aarch64.AppImage` | Linux on 64-bit ARM | Preview, new in 0.7.3. The same as the x86-64 AppImage. |
-| `DKB-Setup-<version>-macos-arm64.zip` | macOS 14.4 or later, Apple silicon | Preview. Same idea with `setup.command`; the game runs on MoltenVK. The native Metal back end (`DKB_GPU=metal`) needs macOS 26 and a build with the macOS 26 SDK (Xcode 26); otherwise the game stays on MoltenVK and says why. |
+| Package | Platform | Notes |
+| --- | --- | --- |
+| `DKB-Launcher.exe` | Windows 10/11 x64 | Recommended. Downloads the tools zip, verifies SHA-256, builds from your dump, and checks for future updates. |
+| `DKB-Setup-1.0.0-windows.zip` | Windows 10/11 x64 | Full offline-ready tools bundle with the modernized GUI setup. |
+| `dkb-release.txt` | Launcher manifest | Version, asset sizes, and SHA-256 checksums. |
+| `DKB-Setup-1.0.0-linux-x86_64.tar.gz` | Linux x86-64 | Preview source package (`setup.sh`). |
+| `DKB-Setup-1.0.0-x86_64.AppImage` / `aarch64.AppImage` | Linux | Preview self-contained AppImages. |
+| `DKB-Setup-1.0.0-macos-arm64.zip` | macOS 14.4+ arm64 | Preview source package (`setup.command`). |
 
-## Requirements (Windows)
+## Credits
 
-- NVIDIA GPU with a recent driver (tested on an RTX 5060 Ti and an RTX 3070 Ti Laptop). AMD and Intel are experimental (#3); RADV performance on Linux is tracked in #668, Intel Iris Xe in #666.
-- 16 GB of RAM plus a large page file; 32 GB is comfortable. Cards with 4 GB of video memory should use `preset = 1` or `2` (docs/requirements.md).
-- A controller is recommended. Switch 2 controllers on USB work without Steam (`pad_libusb`, docs/controls.md).
-- Handhelds: the device profiles are starting points (Steam Deck, ROG Ally, Legion Go, MSI Claw); tester numbers are welcome in #671 and the tester guide.
+Built on upstream **[Lucas-blip-png/dkb-pc-recomp](https://github.com/Lucas-blip-png/dkb-pc-recomp)** (`v0.7.3`) and
+**[TotK Recomp](https://github.com/valentderah/totk-pc-recomp)** by valentderah, plus Eglantine (Eden Emulator Project),
+Ryujinx, GRAnimated/DKBananza, libvpx, Switchbrew, and all contributors listed in `THIRD_PARTY_NOTICES.md`.
 
-## Known issues
+Licensed under **GPL-3.0-or-later** (`LICENSE`); files originating from TotK Recomp keep their **MIT** terms
+(`LICENSE-MIT`).
 
-- Crashes without a reproduction here yet: #126 (Lagoon to Hilltop tunnel), #642 and #573 (game objects freed while in use), #707, and one save that closes the game while it loads (#807). A save or an input recording (F1) helps most.
-- On AMD cards on Windows, the first visit to a scene can stop for a few seconds while the driver builds its pipelines (#794); the next visits do not.
-- Stray particles (sparks, orange droplets) in some places on AMD's Windows driver (#524, #571), and on one laptop a coloured haze around the player that comes and goes (#450).
-- On CPUs with 4 to 6 threads, heavy scenes such as the Hilltop Layer stay around 50 to 56 fps on 4 threads, limited by the game's own code (#141). `draw_distance = 50` draws about 45 % fewer objects.
-- macOS runs well below full speed: Metal has no geometry stage and no 64-bit floats, so both are emulated (#769, #151).
-- DLSS with `scene_res = full` runs as DLAA at the full output size, which costs a lot of GPU time at 4K (#709); `scene_res = auto` is the fast setting.
-
-## Reporting a bug
-
-Open an issue with the log (`logs/dkb.log`), the build line at its top (`dkb 0.7.3+<commit>`), your GPU and driver, and what you did before it failed. F1 > Menu > Save bug report packs the logs, `dkb.ini` and the last input recording into one zip. **Never share generated files, keys or screenshots that show game content.** Questions and chat: the [Discord server](https://discord.gg/kCkDsqu37y) (#help, #bugs, and #brasil in Portuguese).
-
-## Support the project
-
-Tips go to [ko-fi.com/lucasblippng](https://ko-fi.com/lucasblippng) or [GitHub Sponsors](https://github.com/sponsors/Lucas-blip-png), once or monthly. A tip pays for time on the project; it buys no game files, builds or early access, and everything stays open source. The current goal is US$20 a month for the Claude Pro plan used to work on the project. Starring the repository and sharing it with people who know GPUs, ARM64 or the Switch helps too.
-
-Roadmap: #10.
-
-**Full Changelog**: https://github.com/Lucas-blip-png/dkb-pc-recomp/compare/v0.7.1...v0.7.3
+**Source diff vs upstream `75e470d7`:** https://github.com/INFINITY99K/dkb-pc-recomp/tree/perf-edition
