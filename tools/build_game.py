@@ -115,9 +115,8 @@ if DARWIN and (HOMEBREW_LLVM / 'clang').is_file():
 
 # Flags for generated code as LAS Recomp builds it (Makefile GENFLAGS, Windows), plus -march for the FP/SIMD lowering.
 # On AArch64 the lowering uses GCC vector extensions and fma, both baseline there, so no -mcpu is needed.
-GEN_FLAGS = ['-O1', '-fno-strict-aliasing', '-fno-math-errno', '-Wno-return-type', '-Wno-unused-label',
-             '-fvisibility=hidden']
-RT_FLAGS = ['-O2', '-g', '-Wall', '-fno-strict-aliasing', '-fno-math-errno']
+GEN_FLAGS = ['-O1', '-fno-strict-aliasing', '-Wno-return-type', '-Wno-unused-label', '-fvisibility=hidden']
+RT_FLAGS = ['-O2', '-g', '-Wall', '-fno-strict-aliasing']
 X86 = platform.machine().lower() in ('x86_64', 'amd64')   # -march is chosen after the options (host_march)
 if WIN:
     # _WIN32_WINNT: Windows 10, the port's minimum. MSYS2's headers default to it, llvm-mingw's (the release toolchain)
@@ -980,7 +979,7 @@ def main():
     if gen_o2:
         GEN_FLAGS[0] = '-O2'
     if args.fast_fp or os.environ.get('DKB_FAST_FP') == '1':
-        GEN_FLAGS.append('-DDKB_FAST_FP')
+        GEN_FLAGS.extend(['-DDKB_FAST_FP', '-fno-math-errno'])
     if args.fast_fp_rn or os.environ.get('DKB_FAST_FP_RN') == '1':
         GEN_FLAGS.append('-DDKB_FAST_FP_RN')
 
