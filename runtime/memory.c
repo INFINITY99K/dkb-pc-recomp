@@ -265,14 +265,11 @@ static int freeze_locked(uint64_t r, int *why) {
     uint64_t a = r << FRZ_SHIFT, end = a + FRZ_SIZE, run[256][2];
     int n = 0;
     int held = prb_held(a, FRZ_SIZE);
-    if (held == 2 || (held && !frz_lazy)) return *why = FRZ_NO_GUARD, 0;
-    if (held == 3) return *why = FRZ_NO_STATE, 0;
+    if (held == 2 || (held == 1 && !frz_lazy)) return *why = FRZ_NO_GUARD, 0;
     for (uint64_t x = a, y; x < end; x = y) {
         int st = plat_mem_state(x, end, &y);
         if (st == PLAT_PROT_RW) {
-            // Cap fragmented PRB_OWN regions at 32 runs so freeze/thaw does not run hundreds of VirtualProtect calls
-            // under frz_lock.
-            if (n == 256 || (held && n == 32)) return *why = FRZ_NO_STATE, 0;
+            if (n == 256) return *why = FRZ_NO_STATE, 0;
             run[n][0] = x, run[n][1] = y, n++;
         } else if (st == PLAT_PROT_NONE) {
             if (!frz_lazy || !held || !prb_all_own(x, y)) return *why = FRZ_NO_STATE, 0;
@@ -376,25 +373,19 @@ static uint32_t *prb_slot(uint64_t a) {
 }
 
 // Whether a page of [a, a+n) (inside one chunk of states) is guarded or claimed (freeze_locked).
-// Returns: 0 none, 1 only settled PRB_OWN pages (<= 32 non-OWN runs), 2 a claimed (PRB_BUSY) or read-probe (PRB_ON)
-// page, 3 settled PRB_OWN pages fragmenting the region into > 32 non-OWN runs (freeze_locked caps RW runs at 32).
+// Returns: 0 none, 1 only settled PRB_OWN pages, 2 a claimed (PRB_BUSY) or read-probe (PRB_ON) page.
 static int prb_held(uint64_t a, uint64_t n) {
     if (a >= RT_ADDRESS_LIMIT) return 0;
     const uint32_t *c = __atomic_load_n(&prb[a >> PRB_CHUNK_SHIFT], __ATOMIC_ACQUIRE);
     if (!c) return 0;
-    int own = 0, runs = 0, in_zero = 0;
-    uint64_t base = (a >> 12) & (PRB_PER_CHUNK - 1), count = n >> 12;
-    for (uint64_t i = 0; i < count; i++) {
-        uint32_t v = __atomic_load_n(&c[base + i], __ATOMIC_ACQUIRE);
-        if (!v) {
-            if (!in_zero) runs++, in_zero = 1;
-            continue;
-        }
+    int own = 0;
+    for (uint64_t p = a; p < a + n; p += PAGE) {
+        uint32_t v = __atomic_load_n(&c[(p >> 12) & (PRB_PER_CHUNK - 1)], __ATOMIC_ACQUIRE);
+        if (!v) continue;
         if (v != PRB_OWN) return 2;
         own = 1;
-        in_zero = 0;
     }
-    return !own ? 0 : runs > 32 ? 3 : 1;
+    return own;
 }
 
 // Whether every page of [a, b) (inside one chunk of states) is a settled GPU-owned page (PRB_OWN).
@@ -781,8 +772,10 @@ int mem_guard_drop(uint64_t a, uint64_t n, int *claimed) {
             uint32_t *c = __atomic_load_n(&prb[ci], __ATOMIC_ACQUIRE);
             if (!c) {
                 if (r1 > r0) {
+                    int prot = frz[r0 >> FRZ_SHIFT] ? PLAT_PROT_READ : PLAT_PROT_RW;
                     frz_lock_take();
-                    plat_mem_protect(r0, r1 - r0, frz[r0 >> FRZ_SHIFT] ? PLAT_PROT_READ : PLAT_PROT_RW);
+                    if (!plat_mem_protect(r0, r1 - r0, prot))
+                        for (uint64_t q = r0; q < r1; q += PAGE) plat_mem_protect(q, PAGE, prot);
                     plat_mutex_unlock(&frz_lock);
                     uint32_t *rc = __atomic_load_n(&prb[r0 >> PRB_CHUNK_SHIFT], __ATOMIC_ACQUIRE);
                     for (uint64_t q = r0; q < r1; q += PAGE)
@@ -804,8 +797,10 @@ int mem_guard_drop(uint64_t a, uint64_t n, int *claimed) {
             continue;
         }
         if (r1 > r0) {
+            int prot = frz[r0 >> FRZ_SHIFT] ? PLAT_PROT_READ : PLAT_PROT_RW;
             frz_lock_take();
-            plat_mem_protect(r0, r1 - r0, frz[r0 >> FRZ_SHIFT] ? PLAT_PROT_READ : PLAT_PROT_RW);
+            if (!plat_mem_protect(r0, r1 - r0, prot))
+                for (uint64_t q = r0; q < r1; q += PAGE) plat_mem_protect(q, PAGE, prot);
             plat_mutex_unlock(&frz_lock);
             uint32_t *rc = __atomic_load_n(&prb[r0 >> PRB_CHUNK_SHIFT], __ATOMIC_ACQUIRE);
             for (uint64_t q = r0; q < r1; q += PAGE)

@@ -68,7 +68,6 @@ def main():
         statement(src, 'static uint64_t gen_pages'),
         line(src, '#define REG_SHIFT '),
         statement(src, 'static uint32_t reg_max'),
-        statement(src, 'static uint8_t reg_refuse_strikes'),
         statement(src, 'static uint32_t *own_chunk'),
         line(src, '#define CPU_WRITTEN_WORDS '),
         statement(src, 'static uint64_t *cpu_written_chunk'),
