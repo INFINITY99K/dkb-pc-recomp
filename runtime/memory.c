@@ -781,8 +781,10 @@ int mem_guard_drop(uint64_t a, uint64_t n, int *claimed) {
             uint32_t *c = __atomic_load_n(&prb[ci], __ATOMIC_ACQUIRE);
             if (!c) {
                 if (r1 > r0) {
+                    int prot = frz[r0 >> FRZ_SHIFT] ? PLAT_PROT_READ : PLAT_PROT_RW;
                     frz_lock_take();
-                    plat_mem_protect(r0, r1 - r0, frz[r0 >> FRZ_SHIFT] ? PLAT_PROT_READ : PLAT_PROT_RW);
+                    if (!plat_mem_protect(r0, r1 - r0, prot))
+                        for (uint64_t q = r0; q < r1; q += PAGE) plat_mem_protect(q, PAGE, prot);
                     plat_mutex_unlock(&frz_lock);
                     uint32_t *rc = __atomic_load_n(&prb[r0 >> PRB_CHUNK_SHIFT], __ATOMIC_ACQUIRE);
                     for (uint64_t q = r0; q < r1; q += PAGE)
@@ -804,8 +806,10 @@ int mem_guard_drop(uint64_t a, uint64_t n, int *claimed) {
             continue;
         }
         if (r1 > r0) {
+            int prot = frz[r0 >> FRZ_SHIFT] ? PLAT_PROT_READ : PLAT_PROT_RW;
             frz_lock_take();
-            plat_mem_protect(r0, r1 - r0, frz[r0 >> FRZ_SHIFT] ? PLAT_PROT_READ : PLAT_PROT_RW);
+            if (!plat_mem_protect(r0, r1 - r0, prot))
+                for (uint64_t q = r0; q < r1; q += PAGE) plat_mem_protect(q, PAGE, prot);
             plat_mutex_unlock(&frz_lock);
             uint32_t *rc = __atomic_load_n(&prb[r0 >> PRB_CHUNK_SHIFT], __ATOMIC_ACQUIRE);
             for (uint64_t q = r0; q < r1; q += PAGE)

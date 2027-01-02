@@ -1066,10 +1066,12 @@ enum { AP_NONE, AP_RETRY, AP_SENT };
 // and kern_ap_yield, which clears ap_pending, lie outside the lifted range (ap_init checks it), so an owner running
 // lifted code is not on its way to the stub and cannot take the old redirect after the new one; ap_rip is only ever
 // written there, so the stub never jumps back through a value meant for another redirect.
+static int g_ap_busy;   // G held: at most one thread runs plat_intr_stop/resume outside G (prevents mutual suspend)
+
 static int ap_try(RtThread *w) {
     RtThread *o = w->target;
     if (!o || o->cur_core < 0 || !o->preempt) return AP_NONE;
-    if (!o->hthr || o->ap_in_flight || o->exited || o->exiting) return AP_RETRY;
+    if (!o->hthr || o->ap_in_flight || g_ap_busy || o->exited || o->exiting) return AP_RETRY;
     int safe = RT_KNOB_ON(g_ap_safe_mode);
     uint64_t now = kern_now_ns();
     int stale = 0;   // a pending redirect old enough to be checked for loss
@@ -1092,16 +1094,18 @@ static int ap_try(RtThread *w) {
     uint32_t o_handle = o->handle;
     int o_prio = o->prio;
     o->ap_in_flight = 1;
+    g_ap_busy = 1;
     unlock();
 
-    // Outside G: stop, inspect, and resume o without holding G (zero deadlock risk; thread_finish waits for
-    // ap_in_flight == 0 before freeing hthr/tlr/o).
+    // Outside G: stop, inspect, and resume o without holding G (g_ap_busy ensures only one stop runs at a time,
+    // preventing mutual SuspendThread deadlocks; thread_finish waits for ap_in_flight == 0 before freeing o).
     uint64_t rip = 0, rsp = 0;
     int st = plat_intr_stop(hthr, &rip, &rsp);
     if (!st) {
         lock();
         o->ap_next = now + AP_GAP_NS;
         o->ap_in_flight = 0;
+        g_ap_busy = 0;
         if (o->exiting && o->cv_sleeping) plat_cond_signal(&o->cv);
         g_ap_fail++;
         return AP_RETRY;
@@ -1152,6 +1156,7 @@ static int ap_try(RtThread *w) {
     if (to && !res_ok) __atomic_store_n(&o->ap_pending, 0, __ATOMIC_RELEASE);
     o->ap_next = now + (short_gap ? AP_SHORT_GAP_NS : AP_GAP_NS);
     o->ap_in_flight = 0;
+    g_ap_busy = 0;
     if (o->exiting && o->cv_sleeping) plat_cond_signal(&o->cv);
     int lost_log = 0, unrep_log = 0;
     if (lost_expired) {
@@ -3278,21 +3283,23 @@ void kern_fiber_initialize(Cpu *c) {
     uint64_t addr = c->x[0];
     Fiber *f = fiber_find(addr);
     if (f && f->running) rt_fatal("InitializeFiber(%#llx): the fiber is running", (unsigned long long)addr);
+    void *f_dcache = NULL;
     if (!f) {
         f = calloc(1, sizeof *f);
         Cpu *fc = plat_aligned_alloc(sizeof(Cpu), 64);
         if (!f || !fc) rt_fatal("kernel: fiber allocation");
         f->cpu = fc;
+        f_dcache = rt_dispatch_dcache_alloc();
         plat_mutex_lock(&g_fiber_lock);
         int i = 0;
         while (i < FIBER_MAX && g_fibers[i]) i++;
         if (i == FIBER_MAX) rt_fatal("kernel: more than %d fibers", FIBER_MAX);
         g_fibers[i] = f;
         plat_mutex_unlock(&g_fiber_lock);
-    } else if (f->host) {
-        plat_fiber_free(f->host);
+    } else {
+        f_dcache = f->cpu->dcache ? f->cpu->dcache : rt_dispatch_dcache_alloc();
+        if (f->host) plat_fiber_free(f->host);
     }
-    void *f_dcache = f->cpu->dcache ? f->cpu->dcache : rt_dispatch_dcache_alloc();
     memset(f->cpu, 0, sizeof *f->cpu);
     f->cpu->dcache = f_dcache;
     f->cpu->excl_addr = ~0ull;

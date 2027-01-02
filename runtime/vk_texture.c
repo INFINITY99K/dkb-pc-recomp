@@ -748,19 +748,21 @@ static void sweep_released(void) {
 // "left uninitialised" aliases a minute).
 #define PRESSURE_STEP 32
 static int vram_pressure = -1;
+static uint32_t pressure_mask = 31;   // every 32 submits below 80% VRAM, tightening to every 8 at >= 80%
 static uint64_t n_pressure_drops;
 
-static void sweep_pressure(void) {   // tex_lock held
+static int pressure_should_query(uint32_t epoch) {   // tex_lock held
     if (vram_pressure < 0) {
         const char *s = cfg_get("DKB_TEX_VRAM_PRESSURE");
         vram_pressure = s && *s ? atoi(s) : 90;
         if (vram_pressure < 0 || vram_pressure > 100) vram_pressure = 90;
         rt_log("vk: released textures under VRAM pressure: %s%d%%", vram_pressure ? "dropped above " : "off", vram_pressure);
     }
-    if (!vram_pressure || !rel_head || (submit_epoch & 31) || tex_frozen) return;   // the budget query every 32 submits
-    uint64_t used, budget;
-    int exact;
-    if (!vk_mem_vram(&used, &budget, &exact) || used <= budget / 100 * (uint64_t)vram_pressure) return;
+    return vram_pressure && rel_head && !(epoch & __atomic_load_n(&pressure_mask, __ATOMIC_RELAXED)) && !tex_frozen;
+}
+
+static void sweep_pressure_drop(void) {   // tex_lock held
+    if (!rel_head || tex_frozen) return;
     int dropped = 0;
     for (Tex *e = rel_head, *next; e && dropped < PRESSURE_STEP; e = next) {
         next = e->rel_next;
@@ -1807,7 +1809,8 @@ void vk_texture_new_submit(void) {
     int rel = 0;
     lock();
     if (!++submit_epoch) submit_epoch = 1;
-    sweep_pressure();
+    int check_vram = pressure_should_query(submit_epoch);
+    int vram_pct = vram_pressure;
     static uint64_t log_at;
     uint64_t f = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED) / 60;
     if ((rt_trace & RT_TRACE_PERF) && f != log_at && tex_alias > 0) {
@@ -1826,6 +1829,22 @@ void vk_texture_new_submit(void) {
         n_takeback = n_tb_not_target = n_tb_desc = n_tb_upload = 0;
     }
     unlock();
+    // Query VRAM budget outside tex_lock so WDDM kernel queries never stall texture lookups on slice workers.
+    if (check_vram) {
+        uint64_t used, budget;
+        int exact;
+        if (vk_mem_vram(&used, &budget, &exact) && budget) {
+            uint32_t next_mask = used >= budget / 5 * 4 ? 7u : 31u;
+            int over = used > budget / 100 * (uint64_t)vram_pct;
+            if (next_mask != __atomic_load_n(&pressure_mask, __ATOMIC_RELAXED))
+                __atomic_store_n(&pressure_mask, next_mask, __ATOMIC_RELAXED);
+            if (over) {
+                lock();
+                sweep_pressure_drop();
+                unlock();
+            }
+        }
+    }
     // Log outside tex_lock so disk/log mutex stalls never block all replay threads.
     if (do_log) {
         rt_log("perf: frame %llu: texture aliases: content copied %llu, filled from storage %llu, left uninitialised %llu",

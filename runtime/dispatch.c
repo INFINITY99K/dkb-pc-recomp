@@ -252,14 +252,21 @@ static __attribute__((noinline)) void dispatch_preempt(Cpu *c) {
 typedef struct { uint64_t pc; GuestFn fn; } DispCache;
 static _Thread_local DispCache dcache_tls[DCACHE_N];
 
-void *rt_dispatch_dcache_alloc(void) { return calloc(DCACHE_N, sizeof(DispCache)); }
+void *rt_dispatch_dcache_alloc(void) {
+    DispCache *p = calloc(DCACHE_N, sizeof(DispCache));
+    if (p) {
+        // Fill empty slots with an impossible unaligned ARM64 PC so a guest jump to 0 never hits NULL.
+        for (int i = 0; i < DCACHE_N; i++) p[i].pc = 1;
+    }
+    return p;
+}
 void rt_dispatch_dcache_free(void *p) { free(p); }
 
 // Cold fallback when c->dcache is NULL (e.g. stack-allocated Cpu in ipc.c), tail-called so rt_dispatch keeps no stack frame.
 static __attribute__((noinline)) void dispatch_no_dcache(Cpu *c) {
     uint64_t pc = c->pc;
     DispCache *dc = &dcache_tls[((pc >> 2) ^ (pc >> 11)) & (DCACHE_N - 1)];
-    if (__builtin_expect(dc->pc == pc, 1)) __attribute__((musttail)) return dc->fn(c);
+    if (__builtin_expect(pc && dc->pc == pc, 1)) __attribute__((musttail)) return dc->fn(c);
     uint64_t i = __builtin_rotateright64(pc - D.lo, 2);
     uint32_t off = i < D.slots ? D.slot[i] : 0;
     if (__builtin_expect(!off, 0)) __attribute__((musttail)) return dispatch_slow(c);

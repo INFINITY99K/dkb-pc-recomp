@@ -5144,10 +5144,7 @@ static void own_take(PoolRec *r, const StRange *add, int n, const uint8_t *tmap,
         // of a reloaded layer, whose new arena the GPU writes in thousands of scattered pages, one staged_wb_done took
         // 125-163 ms, a delay of every later fence the game waits for.
         uint64_t n_run = pg[k - 1] + 0x1000 - pg[i], ta = qpc();
-        int any_frozen = 0;
-        for (uint64_t ra = pg[i] & ~((1ull << REG_SHIFT) - 1); ra < pg[i] + n_run; ra += 1ull << REG_SHIFT)
-            if (mem_frozen(ra)) { any_frozen = 1; break; }
-        if (any_frozen) mem_thaw_keep(pg[i], n_run);
+        mem_thaw_keep(pg[i], n_run);
         uint64_t tb = qpc(), t_commit = 0;
         int failed, made = mem_guard_own_range(pg[i], n_run, &failed);
         if (failed) {
@@ -5237,9 +5234,12 @@ static void own_settle_failed(PoolRec *r, const uint64_t *pg, int npg) {
     static VkBufferCopy *reg;
     static int ccut, creg;
     static volatile int32_t logged;
-    int n = 0;
+    int n = 0, retries = 0;
     uint64_t total = 0;
     plat_mutex_lock(&own_lock);
+refetch_failed:
+    n = 0;
+    total = 0;
     for (int i = 0; i < npg && st_find(r->import_lo) == r; i++) {   // (a pool released meanwhile: nothing to repair)
         if (mem_guard_state(pg[i])) continue;   // owned or claimed by now: not one of the open pages this repairs
         uint64_t lo = pg[i] - r->import_lo, hi = lo + 0x1000;
@@ -5271,7 +5271,7 @@ static void own_settle_failed(PoolRec *r, const uint64_t *pg, int npg) {
             __atomic_or_fetch(&r->cpu_read_reg[lo >> 27], 1ull << ((lo >> 21) & 63), __ATOMIC_RELEASE);
             plat_inc64(&own_switched);
         }
-        if (plat_inc32(&logged) <= 16)
+        if (!retries && plat_inc32(&logged) <= 16)
             rt_log("mem: staged pool %#llx: page %#llx could not be protected for its GPU-owned bytes; %llu bytes fetched "
                    "at once and the page goes back to the fence copy-back", (unsigned long long)r->lo,
                    (unsigned long long)pg[i], (unsigned long long)bytes);
@@ -5279,16 +5279,29 @@ static void own_settle_failed(PoolRec *r, const uint64_t *pg, int npg) {
     if (total) {
         VkBuffer sb;
         VmaAllocation sa;
-        r->own_fetching++;
-        plat_mutex_unlock(&own_lock);
-        plat_mutex_lock(&fc_lock);
-        const uint8_t *map = own_gpu_read(r, reg, n, total, &sb, &sa, pg[0]);
-        plat_mutex_unlock(&fc_lock);
-        plat_mutex_lock(&own_lock);
-        if (!--r->own_fetching) plat_cond_broadcast(&own_fetch_cv);
+        const uint8_t *map;
+        if (retries >= 2) {   // cap unlocked retries so concurrent GPU writes cannot livelock the fetch
+            plat_mutex_lock(&fc_lock);
+            map = own_gpu_read(r, reg, n, total, &sb, &sa, pg[0]);
+            plat_mutex_unlock(&fc_lock);
+        } else {
+            uint64_t gen0 = r->own_gen;
+            r->own_fetching++;
+            plat_mutex_unlock(&own_lock);
+            plat_mutex_lock(&fc_lock);
+            map = own_gpu_read(r, reg, n, total, &sb, &sa, pg[0]);
+            plat_mutex_unlock(&fc_lock);
+            plat_mutex_lock(&own_lock);
+            if (!--r->own_fetching) plat_cond_broadcast(&own_fetch_cv);
+            if (r->own_gen != gen0) {
+                vmaDestroyBuffer(vk_ctx()->vma, sb, sa);
+                retries++;
+                goto refetch_failed;
+            }
+        }
         for (int i = 0; i < n; i++) {
             uint64_t dst = r->import_lo + cut[i].lo, sz = cut[i].hi - cut[i].lo;
-            if (mem_frozen(dst & ~((1ull << REG_SHIFT) - 1))) mem_thaw_keep(dst, sz);
+            mem_thaw_keep(dst, sz);
             memcpy((void *)(uintptr_t)dst, map + reg[i].dstOffset, sz);
         }
         vmaDestroyBuffer(vk_ctx()->vma, sb, sa);
@@ -5299,36 +5312,6 @@ static void own_settle_failed(PoolRec *r, const uint64_t *pg, int npg) {
         for (int i = 0; i < n; i++)
             cpu_written_mark_range(r->import_lo + cut[i].lo, cut[i].hi - cut[i].lo);
     }
-}
-
-// own_lock held: 1 if r->own gained any byte on a claimed page of [lo, hi) that sorted disjoint cut[0..ncut) misses.
-static int own_fetch_uncovered(const PoolRec *r, uint64_t lo, uint64_t hi, uint32_t mine,
-                               const struct KeptRange *cut, int ncut) {
-    int k = 0, m = r->nown;
-    while (k < m) {
-        int mid = (k + m) / 2;
-        if (r->own[mid].hi <= lo) k = mid + 1;
-        else m = mid;
-    }
-    int c = 0;
-    for (; k < r->nown && r->own[k].lo < hi; k++) {
-        uint64_t a = r->own[k].lo > lo ? r->own[k].lo : lo, b = r->own[k].hi < hi ? r->own[k].hi : hi;
-        for (uint64_t x = a; x < b;) {
-            uint64_t e = (x & ~0xfffull) + 0x1000;
-            if (e > b) e = b;
-            if (mine >> ((x - lo) >> 12) & 1) {
-                uint64_t y = x;
-                while (c < ncut && cut[c].hi <= y) c++;
-                while (y < e && c < ncut && cut[c].lo <= y) {
-                    y = cut[c].hi;
-                    if (y < e) c++;
-                }
-                if (y < e) return 1;
-            }
-            x = e;
-        }
-    }
-    return 0;
 }
 
 // memory.c probe_fault and prb_release: page (claimed, read-write) is GPU-owned. kernel: a host path that hands it to
@@ -5357,6 +5340,7 @@ static int staged_fetch(uint64_t page, int write, uint64_t rip, int kernel) {
     static _Thread_local int ccut, creg;
     uint32_t got = 0;   // bit k: page w0 + k * 4 KiB had owned bytes this fetch brings in
     uint64_t total = 0, lo = w0 - r->import_lo, hi = w1 - r->import_lo;
+    int retries = 0;
 refetch:
     got = 0, total = 0;
     int n = 0;
@@ -5390,7 +5374,7 @@ refetch:
         VkBuffer sb;
         VmaAllocation sa;
         const uint8_t *map;
-        if (r->t_rec) {   // fetch_test: keep own_lock held across ft_check
+        if (retries >= 2) {   // cap unlocked retries so concurrent GPU writes cannot livelock the fetch
             plat_mutex_lock(&fc_lock);
             map = own_gpu_read(r, reg, n, total, &sb, &sa, page);
             plat_mutex_unlock(&fc_lock);
@@ -5403,8 +5387,9 @@ refetch:
             plat_mutex_unlock(&fc_lock);
             plat_mutex_lock(&own_lock);
             if (!--r->own_fetching) plat_cond_broadcast(&own_fetch_cv);
-            if (r->own_gen != gen0 && own_fetch_uncovered(r, lo, hi, mine, cut, n)) {
+            if (r->own_gen != gen0) {
                 vmaDestroyBuffer(vk_ctx()->vma, sb, sa);
+                retries++;
                 goto refetch;
             }
         }
@@ -5529,6 +5514,7 @@ static void staged_own_shutdown(VkCtx *c) {
     plat_mutex_lock(&own_lock);
     for (int i = 0; i < nst_pools; i++) {
         PoolRec *r = st_pools[i];
+        while (r->own_fetching > 0) plat_cond_wait(&own_fetch_cv, &own_lock);
         int claimed;
         mem_guard_drop(r->import_lo, r->import_hi - r->import_lo, &claimed);
         free(r->own);
